@@ -21,11 +21,13 @@
 //      存活判定要排除 Chromium/Electron 应用主进程退出后残留的
 //      --type=renderer/utility 辅助进程（它们与主程序共用 exe 路径），
 //      否则“已经关掉的应用”会一直被显示成仍在运行（网易云音乐实测）。
-//   5. 点击行为：托盘图标驻留应用 存在未最小化的打开窗口时 最小化全部打开的
-//      窗口；没有未最小化窗口（全部最小化/隐藏、纯托盘驻留）时 点击其系统
-//      托盘图标（TrayList 方式），窗口显示/隐藏交给应用自己的托盘处理器；
-//      普通应用未在前台时 打开该应用的全部主窗口（最小化的一次性恢复），
-//      前台时 最小化全部；未运行的应用正常启动；
+//   5. 点击行为：所有应用共用同一套“任务栏切换”语义 —— 已经是当前聚焦应用
+//      （系统前台 / 顶栏目标）时 最小化全部窗口；不是聚焦应用时 打开它的
+//      全部主窗口（最小化的一次性恢复）并把前台与顶栏都切过去，绝不反过来
+//      把后台应用窗口收走。托盘图标驻留应用只在“已聚焦且存在未最小化窗口”
+//      时最小化；没有可显示的窗口（全部最小化/隐藏、纯托盘驻留）时点击其
+//      系统托盘图标（TrayList 方式），窗口显示/隐藏交给应用自己的托盘处理器；
+//      未运行的应用正常启动；
 //      启动时有 macOS 风格弹跳动画直到应用出现；中键关闭该应用全部窗口
 //   6. 自动收起开关（空白区/图标右键菜单，注册表持久化）：光标离开 Dock
 //      即收起到屏幕底边，触碰下缘触发条展开；开启期间与顶栏联动 ——
@@ -243,10 +245,9 @@ constexpr UINT kMsgTriggerDone = WM_APP + 3;  // 托盘触发完成（worker →
 constexpr UINT kMsgHookClick = WM_APP + 4; // 低层鼠标钩子采集的点击 → 主窗口线程执行
 constexpr UINT kMsgHookMouse = WM_APP + 5; // 低层鼠标钩子：进入/离开 Dock 状态切换 → 主窗口线程
 constexpr UINT kMsgDockDrag = WM_APP + 6;  // 低层鼠标钩子：固定区拖拽重排的移动/松手
-// → 顶栏:点击"已打开的应用"并激活后,显式请求顶栏聚焦该应用窗口。
-// 顶栏的目标粘住逻辑只认鼠标显式点击/Alt+Tab,Dock 窗口点击不算
-// 显式切换目标(套件窗口),因此由 Dock 直接指明目标窗口;
-// lParam = 目标窗口 HWND(0 = 无直接句柄,仅解除粘住并跟随当前前台)
+// → 顶栏:点击"已打开的应用"并激活后,请求顶栏聚焦该应用窗口。
+// 顶栏本来就会无条件跟随系统前台，这条消息只是省掉一拍前台事件的延迟;
+// lParam = 目标窗口 HWND(0 = 无直接句柄,由顶栏重读当前前台)
 constexpr UINT kMsgTopBarFocus = WM_APP + 12;
 // → 顶栏:左上角触发角点击,请求展开/收起顶栏当前应用的音量面板
 constexpr UINT kMsgTopBarVolumePanel = WM_APP + 13;
@@ -262,12 +263,10 @@ constexpr UINT kMsgResidualDone = WM_APP + 16;  // 清理 worker → UI 线程
 // → 顶栏:查询"顶栏当前把哪个应用当作聚焦目标"(wParam = 待判定窗口 HWND,
 // 返回值 1 = 该窗口属于顶栏当前目标应用 / 0 = 否)。与 topbar_main.cpp 同值。
 //
-// 为什么需要它:Dock 判断"点图标 = 最小化该应用 / 聚焦该应用"原本只看系统
-// 前台(GetForegroundWindow)。目标应用被最小化后,Windows 会把前台自动让给
-// 别的窗口,而顶栏按设计"粘住"仍盯着被最小化的应用 —— 两者不一致时,
-// 点浏览器图标会被判成"浏览器已在前台"从而走最小化分支,顶栏继续停在
-// 旧应用上(用户现象:开完 Windows Terminal 再点浏览器,顶栏聚焦仍在终端)。
-// 以顶栏目标(用户看到的聚焦指示)为准,套件内语义才自洽。
+// 为什么需要它:顶栏的聚焦应用无条件跟随系统前台(GetForegroundWindow),
+// 两者通常一致;保留这条查询是为了对齐消息时序差——前台事件还在顶栏的
+// 消息队列里时,直接读系统前台可能拿到"新",而顶栏目标仍是旧值。以顶栏
+// 目标(用户看到的聚焦指示)为准,套件内语义才自洽。
 constexpr UINT kMsgTopBarFocusQuery = WM_APP + 16;
 // ← WinEvent(EVENT_SYSTEM_FOREGROUND)：前台切换（lParam = 新前台 HWND）。
 // 用于两件事：
@@ -282,8 +281,8 @@ constexpr UINT kMsgFullscreen = WM_APP + 17;
 // wParam = 0 仅重读 / 1 强制打开 / 2 强制关闭。与 mywigets_main.cpp 同值。
 constexpr UINT kMsgDockKeepTopSet = WM_APP + 18;
 // → 顶栏：查询「顶栏当前焦点窗口」的 HWND（0 = 当前无聚焦应用）。
-// 后台应用挂起只认顶栏目标，而不是 GetForegroundWindow —— 目标被
-// 最小化后 Windows 会把前台自动让给别的应用，而顶栏按设计继续粘住目标。
+// 顶栏的目标就是系统当前聚焦的窗口（无条件跟随），后台应用挂起以它为准，
+// 与用户看到的聚焦应用保持一致。
 // 与 topbar_main.cpp 的 kDockTargetQueryMsg 同值。
 constexpr UINT kMsgTopBarTargetQuery = WM_APP + 19;
 // ← 顶栏：目标窗口发生变化（lParam = 新目标 HWND，0 = 无目标）。
@@ -2257,12 +2256,10 @@ void ForceForegroundWindow(HWND hwnd) {
     SetForegroundWindow(hwnd);
 }
 
-// 点击 Dock 图标并激活某应用窗口后,显式通知顶栏"聚焦该应用窗口"。
-// 顶栏的目标粘住逻辑只认鼠标显式点击/Alt+Tab,而点击发生在 Dock 自己的
-// 窗口上,不会被当作显式切换目标(套件窗口被 IsControlTarget 排除),
-// 导致顶栏停留在旧目标、不跟随 Dock 切换。此处由 Dock(切换的发起方)
-// 直接指明目标窗口,绕过粘住逻辑。
-// target = nullptr 时仅请求"解除粘住并跟随当前前台"(托盘 UIA 触发场景:
+// 点击 Dock 图标并激活某应用窗口后,通知顶栏"聚焦该应用窗口"。
+// 顶栏无条件跟随系统前台，前台事件本就会完成切换;此处由 Dock(切换的
+// 发起方)直接指明目标窗口，省掉一拍事件延迟。
+// target = nullptr 时由顶栏重读当前前台(托盘 UIA 触发场景:
 // 窗口由应用自己的托盘处理器异步恢复,没有可预知的 HWND)。
 void NotifyTopBarFocus(HWND target) {
     HWND bar = FindWindowW(L"DesktopTopBarWindow", nullptr);
@@ -4742,9 +4739,9 @@ int QueryTopBarFocusAgreement(HWND hwnd) {
 }
 
 // 顶栏明确否认"前台窗口所属应用 = 当前聚焦应用"时返回 false：
-// 用户看到并操作的聚焦应用(顶栏目标)与系统前台不一致——典型场景是目标
-// 应用被最小化后顶栏粘住它、系统前台已自动让给别的应用。此时点 Dock 图标
-// 应走"聚焦该应用"分支,而不是把它当成"已在前台"去最小化。
+// 顶栏的聚焦应用无条件跟随系统前台，正常不会否认；只有前台事件还没被
+// 顶栏处理完（目标仍是旧值）时才可能出现不一致。此时点 Dock 图标应走
+// "聚焦该应用"分支,而不是把它当成"已在前台"去最小化。
 bool ForegroundAppConfirmedByTopBar(HWND fg) {
     if (QueryTopBarFocusAgreement(fg) != 0) return true;
     Logf(L"前台应用与顶栏聚焦目标不一致 → 按“未聚焦”处理（点图标 = 聚焦）");
@@ -4795,8 +4792,9 @@ bool AppOwnsForeground(const DockItem& item) {
 //   进程集合 = 同 exe 的全部进程 + 安装目录树内由它们派生的辅助进程
 //   挂起条件 = 窗口全部最小化，或纯托盘驻留（没有任何可见窗口）且用户
 //              未单独豁免；还有可见且未最小化窗口的应用保持正常运行
-// 顶栏焦点 = 顶栏当前 targetHwnd 所属的应用，而不是 GetForegroundWindow；
-// 但系统前台应用永远额外保护，避免顶栏粘住旧目标时把用户正在操作的应用冻结。
+// 顶栏焦点 = 顶栏当前 targetHwnd 所属的应用；顶栏无条件跟随系统前台，
+// 因此它通常就等于 GetForegroundWindow 的应用。系统前台应用仍额外保护，
+// 避免消息时序差（顶栏目标还没来得及切换）时把用户正在操作的应用冻结。
 //
 // 三条时间/安全边界：
 //   1. 焦点离开后等 kSuspendGraceMs，避免切换瞬间的假“未聚焦”；
@@ -5509,8 +5507,8 @@ void LaunchItem(AppState& s, size_t idx) {
     }
     Logf(L"启动请求：%ls → %ls", item.displayName.c_str(),
          item.launchPath.c_str());
-    // 启动新应用会抢走前台：先让顶栏解除"目标粘住"，否则顶栏会继续停在
-    // 上一个（可能已最小化的）应用上，不跟随新启动的应用。
+    // 启动新应用会抢走前台：让顶栏按"跟随当前前台"规则重读一次，
+    // 新应用的窗口成为前台后由前台事件自然接管。
     NotifyTopBarFocus(nullptr);
     s.pendingLaunches.push_back(PendingLaunch{item.key, GetTickCount64()});
     s.needsRedraw = true;
@@ -7324,7 +7322,7 @@ void WakeTrayOnlyApp(AppState& s, size_t idx) {
     if (item.trayMarked && !pids.empty() && !g_skipTrayTriggerOnce) {
         TrayIconTriggerAsync(s, item.displayName, pids, idx);
         // 托盘触发是异步的（窗口由应用自己的托盘处理器恢复）：
-        // 没有可预知的窗口句柄，仅请求顶栏解除粘住并跟随随后出现的前台
+        // 没有可预知的窗口句柄，让顶栏按"跟随当前前台"规则重读一次
         NotifyTopBarFocus(nullptr);
         return;
     }
@@ -7422,7 +7420,7 @@ void WakeTrayOnlyApp(AppState& s, size_t idx) {
             if (item.trayMarked && !pids.empty()) {
                 if (!g_skipTrayTriggerOnce) {
                     TrayIconTriggerAsync(s, item.displayName, pids, idx);
-                    NotifyTopBarFocus(nullptr);  // 异步托盘触发：解除顶栏粘住
+                    NotifyTopBarFocus(nullptr);  // 异步托盘触发：让顶栏重读当前前台
                 } else {
                     Logf(L"托盘触发失败：%ls 不再外部显示窗口（避免影子窗口）",
                          item.displayName.c_str());
@@ -7527,30 +7525,36 @@ void ToggleFocusOrLaunch(AppState& s, size_t idx, bool iconClick) {
     //   2) 一个未最小化窗口都没有（全部最小化/隐藏、纯托盘驻留）：
     //      等价于点击它的系统托盘图标，由应用自己的托盘处理器决定如何
     //      恢复/显示窗口（微信/钉钉等左键托盘 = 切换主窗）。
+    // 关键：第 1 种语义只在“它已经是当前聚焦应用”时成立。旧实现只要
+    // 有可见窗口就最小化，导致 Edge 在前台时点钉钉图标会把钉钉窗口收走，
+    // 而不是聚焦它。这里与普通应用共用 AppOwnsForeground（顶栏目标 +
+    // 系统前台）判断：不是聚焦应用就落到下面的聚焦路径。
     // 托盘应用在第二种情况下绝不由 Dock 代做 SC_RESTORE / SW_SHOW：
     // 外部窗口操作会与应用内部状态不同步（应用仍认为窗口是隐藏的），
     // 也会绕过托盘单击的应用自定义行为（切换/呼出面板等）。
     if (iconClick && item.trayMarked) {
-        bool minimizedAny = false;
-        for (HWND w : item.windows) {
-            if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) continue;
-            if (IsCloaked(w)) continue;
-            ShowWindow(w, SW_MINIMIZE);
-            minimizedAny = true;
+        if (AppOwnsForeground(item)) {
+            bool minimizedAny = false;
+            for (HWND w : item.windows) {
+                if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) continue;
+                if (IsCloaked(w)) continue;
+                ShowWindow(w, SW_MINIMIZE);
+                minimizedAny = true;
+            }
+            if (minimizedAny) {
+                Logf(L"最小化：%ls", item.displayName.c_str());
+                s.needsRedraw = true;
+                return;
+            }
         }
-        if (minimizedAny) {
-            Logf(L"最小化：%ls", item.displayName.c_str());
-            s.needsRedraw = true;
-            return;
-        }
-        WakeTrayOnlyApp(s, idx);  // 无未最小化窗口 → 托盘图标触发/兜底启动
-        s.needsRedraw = true;
-        return;
+        // 不是当前聚焦应用（或已没有可最小化的窗口）：继续走下面的
+        // 聚焦路径 —— 主窗口可见时整组带到前台，全部隐藏时走托盘触发。
+        // 不再在这里直接 return，否则“点后台托盘应用图标 = 聚焦”永远失效。
     }
 
     // 应用已在前台：点击 = 最小化该应用全部可见窗口（保留原有切换语义）。
-    // 托盘应用的图标点击已在上方处理（最小化或转发托盘图标）；这里只剩
-    // 普通应用与右键菜单的显式「最小化所有窗口」。
+    // 已聚焦的托盘应用在上方就已返回；未聚焦的托盘应用与普通应用一样，
+    // 走到这里时 AppOwnsForeground 为假，继续走下面的聚焦路径。
     if (AppOwnsForeground(item)) {
         bool minimizedAny = false;
         for (HWND w : item.windows) {
@@ -7569,11 +7573,11 @@ void ToggleFocusOrLaunch(AppState& s, size_t idx, bool iconClick) {
         // Dock 图标能把隐藏/最小化的窗口重新打开。
     }
 
-    // 显式窗口操作（右键菜单「打开全部窗口 / 最小化所有窗口」）：托盘应用
-    // 的图标点击已在上方处理（最小化或转发托盘图标），这里只剩普通应用与
-    // 菜单入口。item.windows 只含可见顶层窗口（EnumAppWindowProc 过滤），
-    // 隐藏的 Qt 自绘主窗（“看得见点不动”的影子窗口风险）不在集合内；
-    // 完全没有可操作窗口时仍交给 WakeTrayOnlyApp 做托盘触发/启动兜底。
+    // 显式窗口操作（右键菜单「打开全部窗口 / 最小化所有窗口」与未聚焦
+    // 应用/托盘应用的点图标聚焦）：item.windows 只含可见顶层窗口
+    // （EnumAppWindowProc 过滤），隐藏的 Qt 自绘主窗（“看得见点不动”的
+    // 影子窗口风险）不在集合内；完全没有可操作窗口时仍交给
+    // WakeTrayOnlyApp 做托盘触发/启动兜底。
 
     // 优先使用 Dock 已收集的顶层窗口（item.windows 已包含 UWP 的
     // ApplicationFrameWindow 等真实应用窗口，不能只靠按 exe 枚举线程窗口）。

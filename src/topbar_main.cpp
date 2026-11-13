@@ -2,7 +2,8 @@
 //
 // 功能：
 //   1. 固定在桌面顶部的一条半透明顶栏，外观与其他组件一致（GDI+ 逐像素透明）
-//   2. 层级：默认只不遮挡"当前聚焦窗口"（顶栏自己的聚焦目标，见 UpdateTarget）——
+//   2. 层级：默认只不遮挡"当前聚焦窗口"（= Windows 当前聚焦的窗口，
+//      聚焦应用无条件跟随它所在的应用，不粘住任何旧应用，见 UpdateTarget）——
 //      目标窗口与顶栏矩形重叠时让位到它之下（被它盖住，仍高于其它非聚焦窗口）；
 //      不重叠（含无目标/目标最小化/目标在别的虚拟桌面）时置顶，
 //      覆盖除目标外的所有窗口。不再挂 Progman 属主贴桌面层：
@@ -219,10 +220,10 @@ constexpr ULONGLONG kQuickSettingsAlignSettleMs = 800;
 constexpr int kQuickSettingsCardInsetBase = 8;
 
 // Dock 点击"已打开的应用"并激活后,显式请求顶栏聚焦该应用窗口。
-// 顶栏的目标粘住逻辑不认 Dock 窗口上的点击(套件窗口),若不绕过,
-// 用户从 Dock 切换应用时顶栏会停留在旧目标(如被最小化的应用)。
-// lParam = 目标窗口 HWND;0 = 无直接句柄(异步托盘触发),仅解除粘住
-// 并跟随当前前台。与 dock_main.cpp 的 kMsgTopBarFocus 同值。
+// 顶栏现在无条件跟随系统前台，前台事件本来就会把目标切过去；这条消息
+// 只是省掉一拍事件延迟（顺带覆盖事件偶发丢失的边角）。
+// lParam = 目标窗口 HWND;0 = 无直接句柄(异步托盘触发),由顶栏重读当前前台。
+// 与 dock_main.cpp 的 kMsgTopBarFocus 同值。
 constexpr UINT kDockFocusMsg = WM_APP + 12;
 // 屏幕左上角触发角点击:展开/收起音量面板(当前目标应用的音量)。
 // 与 dock_main.cpp 的 kMsgTopBarVolumePanel 同值。
@@ -234,12 +235,10 @@ constexpr UINT kDockVolumePanelMsg = WM_APP + 13;
 // wParam = 1 覆盖所有窗口 / 0 默认策略。与 dock_main.cpp 同值。
 constexpr UINT kDockStateMsg = WM_APP + 14;
 // ← Dock:查询"顶栏当前把哪个应用当作聚焦目标"。
-// Dock 原本只按系统前台(GetForegroundWindow)判断"点图标 = 最小化还是聚焦"，
-// 这与顶栏目标会打架：目标应用被最小化后 Windows 自动把前台让给别的应用、
-// 而顶栏按设计"粘住"仍盯着被最小化的应用，此时点 Dock 图标会被判定成
-// "该应用已在前台"→走最小化分支，顶栏继续停在旧应用上
-// （用户现象：开完 Windows Terminal 再点浏览器，顶栏聚焦仍在终端）。
-// 以顶栏目标为准，套件内语义才一致：wParam = 待判定的窗口 HWND，
+// Dock 用 GetForegroundWindow 判断"点图标 = 最小化还是聚焦"；顶栏目标也
+// 无条件跟随系统前台，两边通常一致。保留这条查询是为了对齐时序差：
+// 前台事件尚在消息队列里时，Dock 能看到顶栏已经切好的目标，而不是旧值。
+// wParam = 待判定的窗口 HWND，
 // 返回值 1 = 该窗口属于顶栏当前目标应用 / 0 = 否。与 dock_main.cpp 同值。
 constexpr UINT kDockFocusQueryMsg = WM_APP + 16;
 // 顶栏启动查询：向 Dock 询问当前联动展开态（SendMessageTimeout 的返回值 =
@@ -336,11 +335,10 @@ struct AppState {
     void* pvBits = nullptr;
     Gdiplus::Bitmap* bitmap = nullptr;
 
-    // 当前要控制的"前台/最后一次聚焦"窗口
+    // 当前要控制的窗口 = Windows 当前聚焦的窗口（见 UpdateTarget）
     HWND targetHwnd = nullptr;
     bool hasTarget = false;              // 是否有可操作的有效目标窗口
     bool targetMaximized = false;        // 目标当前是否处于最大化
-    bool targetSticky = false;           // 目标最小化后保持跟踪，不跟随系统自动转移的焦点
 
     // 双击顶栏空白处：目标窗口"填充顶栏以外区域"（自定义缩放，非系统最大化，
     // 故 IsZoomed() 不会为真），这里记录各窗口填充前的位置供再次双击还原。
@@ -435,6 +433,9 @@ struct AppState {
     HWND pendingFocusHwnd = nullptr;
     HWND pendingFocusOriginHwnd = nullptr;  // 挂起时的前台窗口：用户未切换则继续抢
     int pendingFocusAttempts = 0;
+    // 前台事件给出的新窗口尚未可见时的延迟复查：记住事件句柄，
+    // 复查时以它为准（GetForegroundWindow 此刻可能还没更新，见 UpdateTarget）
+    HWND pendingForegroundHwnd = nullptr;
     int targetRetryCount = 0;   // 前台窗口创建中不可见的复查次数
 
     // ---- 音量调节（类似 Windows 音量合成器，控制前台窗口所在进程）----
@@ -843,20 +844,11 @@ void TickQuickSettingsAlign(AppState& s) {
 // 官方快捷键，实测能稳定唤出与点击任务栏时钟相同的窗口。
 void ToggleCalendarFlyout() { SendWinChord('N'); }
 
-// 全局钩子：用户"显式选择窗口"的信号（鼠标点击 / Alt+Tab），
-// 供目标跟踪区分系统自动转移焦点与用户主动切换窗口
-HWND g_lastClickWindow = nullptr;
-bool g_altTabPressed = false;
 // Alt+Tab 会话是否仍在进行（Alt 键还没松开）。Win11 的 XAML 切换器
 // 不一定会发 EVENT_SYSTEM_SWITCHSTART/SWITCHEND，所以由低级键盘钩子
 // 自己记录会话，并在 Alt 松开时通知 Dock “落定”—— 否则 Dock 只能等
 // 10s 会话上限才恢复挂起，非目标应用会被无谓地多唤醒几秒。
 bool g_altTabSessionActive = false;
-// 用户点击了套件窗口（Dock/启动台/时钟等）——落点本身不能当目标（不是
-// 任务栏级应用窗），但它同样表明"用户在主动切换应用"：目标粘住态必须
-// 立即解除，否则顶栏会永久停在被最小化的旧目标上
-// （现象：最小化终端后从 Dock/启动台点浏览器，顶栏聚焦仍在终端）。
-bool g_suiteClickSwitch = false;
 HHOOK g_keyHook = nullptr;
 
 bool IsCloaked(HWND hwnd);  // 前置声明（定义在让位判定节）
@@ -917,8 +909,8 @@ bool IsControlTarget(HWND hwnd, HWND self) {    if (!hwnd || hwnd == self) {
         return false;
     }
     // 忽略本套件组件窗口（Dock/时钟/日历/启动台/托盘宿主）：
-    // 独立 exe 模式下与顶栏不同进程，pid 检查拦不住；点击套件窗口
-    // （如 Dock 图标切换应用）不应被视为"显式选择了另一个窗口"
+    // 独立 exe 模式下与顶栏不同进程，pid 检查拦不住；它们不是用户的应用
+    // 窗口（如点击 Dock 图标切换应用时，焦点应由目标应用窗口接管）
     static const wchar_t* kSuiteCls[] = {
         L"DesktopTopBarWindow", L"DesktopDockWindow",
         L"DesktopAnalogClockWindow", L"DesktopCalendarWindow",
@@ -947,8 +939,6 @@ bool IsControlTarget(HWND hwnd, HWND self) {    if (!hwnd || hwnd == self) {
 }
 
 void ResolveVolumeSession(AppState& s);  // 前置声明（定义在前台窗口轮询之后）
-// 目标应用是否还有"看得见且未最小化"的窗口（整组最小化判定，定义在下方）
-bool AppHasVisibleWindow(HWND self, HWND target);
 bool ProcessTreeContains(DWORD rootPid, DWORD sessionPid);  // 前置声明（定义在下方）
 bool RefreshTabs(AppState& s);             // 前置声明（定义在下方）
 int HitTestTab(AppState& s, int x, int y); // 前置声明（定义在下方）
@@ -1034,127 +1024,80 @@ void ApplyTargetInfo(AppState& s, HWND hwnd) {
     if (!hadTarget || previous != hwnd) NotifyDockTargetChanged(hwnd);
 }
 
-// 轮询前台窗口，更新目标与 Chrome 标签。轮询而不是事件绑定，
-// 是为了在 WS_EX_NOACTIVATE（点击不抢占焦点）的前提下，
-// 稳定跟踪"鼠标最后一次聚焦"的窗口。
-//
-// 特殊处理：当当前目标被最小化时，Windows 会自动把前台让给下一个窗口
-// （如 A 最小化后 B 成为前台）。此时顶栏不跟随系统转移——目标保持 A，
-// 直到用户显式点击其他窗口或 Alt+Tab 切换，避免"最小化 A 却变成操作 B"。
-//
-// 例外（本函数入口的整组最小化判定）：被最小化的是该应用的**最后**一张
-// 窗口（如 Dock 点图标"最小化全部窗口"，或最小化单窗口应用的唯一窗口）时，
-// 应用已经没有可展示的窗口，粘在它身上只会让顶栏聚焦一个看不见的应用。
-// 此时不再粘住，改为跟随 Windows 当前聚焦的窗口。
-void UpdateTarget(AppState& s) {
-    HWND fg = GetForegroundWindow();
+// 清空聚焦目标：标签、音量会话与让位层级一并复位。
+void ClearTarget(AppState& s) {
+    const bool hadTarget = s.hasTarget || s.targetHwnd != nullptr;
+    s.targetHwnd = nullptr;
+    s.hasTarget = false;
+    s.targetMaximized = false;
+    s.tabs.clear();
+    s.hoverButton = kHitNone;
+    s.hoverTab = -1;
+    if (s.volumeTargetHwnd != nullptr) {
+        s.volumeTargetHwnd = nullptr;
+        ResolveVolumeSession(s);
+    }
+    // 没有聚焦目标 = 无需让位：退回覆盖态（置顶），并退订移动事件
+    RetargetLocationHook(nullptr);
+    ApplyBarLayer(s, false);
+    if (hadTarget) NotifyDockTargetChanged(nullptr);
+}
 
-    // 目标粘住：当前目标因最小化而失去前台时，保持跟踪它
-    if (s.hasTarget && s.targetHwnd && IsWindow(s.targetHwnd)) {
-        if (IsIconic(s.targetHwnd)) {
-            s.targetSticky = true;
-        }
-        if (s.targetSticky) {
-            // 整组最小化：目标应用已无任何"看得见且未最小化"的窗口
-            // （含最小化动作尚未落到 IsIconic 的竞态帧——那时前台早已
-            // 让给别人，同样按整组最小化处理）。解粘并落到下方通用逻辑：
-            // 跟随 Windows 当前聚焦的窗口；若系统没有给出可聚焦的前台
-            // 窗口，则清空目标（标签清空），而不是继续显示看不见的应用。
-            if (IsIconic(s.targetHwnd) || fg != s.targetHwnd) {
-                if (!AppHasVisibleWindow(s.hwnd, s.targetHwnd)) {
-                    s.targetSticky = false;
-                }
-            }
-        }
-        if (s.targetSticky) {
-            // 用户显式选择：鼠标点击其他窗口 / Alt+Tab
-            HWND explicitHwnd = nullptr;
-            if (g_lastClickWindow && g_lastClickWindow != s.targetHwnd &&
-                IsControlTarget(g_lastClickWindow, s.hwnd)) {
-                explicitHwnd = g_lastClickWindow;
-            } else if (g_altTabPressed && IsControlTarget(fg, s.hwnd)) {
-                explicitHwnd = fg;
-            }
-            const bool suiteSwitch = g_suiteClickSwitch;
-            g_lastClickWindow = nullptr;
-            g_altTabPressed = false;
-            g_suiteClickSwitch = false;
+// 顶栏聚焦应用规则：无条件跟随 Windows 当前聚焦的窗口所在的应用。
+//
+// 唯一事实来源是 GetForegroundWindow()：前台窗口属于哪个应用，顶栏就把该
+// 应用当作当前聚焦应用（目标窗口 = 该前台窗口，标签 = 该应用打开的全部
+// 窗口）。没有"粘住"或"最后一次显式选择"之类的状态——最小化当前窗口后
+// Windows 会把前台让给下一个窗口，顶栏立刻跟着换到那个窗口所属的应用；
+// 从 Dock / 启动台 / 任务栏 / Alt+Tab 切换也一样，谁在前台就跟谁。
+//
+// 不构成"应用前台"的只有本来就不代表应用的窗口：顶栏自身
+// （WS_EX_NOACTIVATE，正常不会成为前台）、任务栏中没有按钮的窗口
+// （系统浮层、托盘应用的临时工具窗、cloaked 窗，判据见 IsTaskbarWindow /
+// IsControlTarget）。前台是这类窗口时保持原目标与原层级不动，避免临时
+// 弹窗一冒出来顶栏就凭空重排；原目标已失效（应用已退出）则清空。
+// 前台窗口创建中尚未可见时同样先保持，由延迟复查定时器在可见后接手
+// （kTargetRetryTimerId）。
+//
+// 用事件/定时器触发而不是死循环轮询：EVENT_SYSTEM_FOREGROUND 与
+// 最小化/还原事件都会调到这里（顶栏是 WS_EX_NOACTIVATE，点击它不抢焦点，
+// 前台始终是用户的应用窗口）。
+//
+// fgEvent：EVENT_SYSTEM_FOREGROUND 回调带来的"新前台窗口"句柄。出上下文
+// 钩子可能先于 GetForegroundWindow() 更新就送达（实测回调里
+// GetForegroundWindow() 仍是旧窗口），这时必须以事件句柄为准，否则会
+// 把刚到前台的窗口当成"没变"而丢掉，顶栏就停在旧应用上。没有事件句柄的
+// 入口（启动 / 定时器 / Dock 通知）传 nullptr，才读 GetForegroundWindow()。
+void UpdateTarget(AppState& s, HWND fgEvent) {
+    const HWND fg = fgEvent ? fgEvent : GetForegroundWindow();
 
-            if (explicitHwnd) {
-                // 用户主动切到其他窗口：解除粘住并切换
-                ApplyTargetInfo(s, explicitHwnd);
-                s.targetSticky = false;
-            } else if (suiteSwitch && IsControlTarget(fg, s.hwnd) &&
-                       fg != s.targetHwnd) {
-                // 用户从套件窗口（Dock 图标 / 启动台）发起的切换：落点不是
-                // 应用窗口，但前台此刻已是用户要去的应用（如 Dock 点浏览器
-                // 时浏览器已在前台）→ 跟随当前前台，解除粘住
-                ApplyTargetInfo(s, fg);
-                s.targetSticky = false;
-            } else if (suiteSwitch) {
-                // 套件操作引发的前台切换可能尚未生效（如启动台正在拉起应用）：
-                // 先解除粘住，目标随后由前台事件 / Dock 通知自然接管
-                s.targetSticky = false;
-            } else if (fg == s.targetHwnd) {
-                // 目标被恢复（win+↑ / 点击任务栏）
-                s.targetSticky = false;
-                ApplyTargetInfo(s, s.targetHwnd);
-            } else {
-                // 系统自动转移（最小化目标导致前台跳到别的窗口）：保持目标
-                s.targetMaximized = IsZoomed(s.targetHwnd) != FALSE;
-            }
-            return;
-        }
+    // 前台是顶栏自身：忽略（WS_EX_NOACTIVATE 本不应成为前台，
+    // 若发生不应因此清掉目标）
+    if (fg == s.hwnd) {
+        return;
     }
 
-    // 非粘住：正常跟随前台窗口；顺带清掉历史显式选择信号
-    g_lastClickWindow = nullptr;
-    g_altTabPressed = false;
-    g_suiteClickSwitch = false;
+    // 前台窗口激活瞬间可能尚未可见（新建窗口创建中）：
+    // 保持当前目标，由 fg 事件处理里的延迟定时器在可见后复查，
+    // 避免"右键新建资源管理器窗口"等场景误清目标导致标签全丢
+    if (fg && IsWindow(fg) && !IsWindowVisible(fg)) {
+        return;
+    }
 
+    // 无条件跟随：前台是可聚焦的应用窗口 → 该窗口所在应用即当前聚焦应用
     if (IsControlTarget(fg, s.hwnd)) {
         ApplyTargetInfo(s, fg);
-        s.targetSticky = false;
-    } else {
-        // 前台是顶栏自身：忽略（顶栏 WS_EX_NOACTIVATE 本不应成为前台，
-        // 若发生不应因此清掉目标）
-        if (fg == s.hwnd) {
-            return;
-        }
-        // 前台窗口激活瞬间可能尚未可见（新建窗口创建中）：
-        // 保持当前目标，由 fg 事件处理里的延迟定时器在可见后复查，
-        // 避免"右键新建资源管理器窗口"等场景误清目标导致标签全丢
-        if (fg && IsWindow(fg) && !IsWindowVisible(fg)) {
-            return;
-        }
-        // 前台是"任务栏中看不见"的窗口（托盘应用的启动器/工具窗、子进程
-        // 消息窗、cloaked 窗，如 hotspot 弹出窗）：顶栏保持原目标与原层级
-        // 完全不动。它既不是任务栏级的应用窗口（没有标签可显示），也不该
-        // 触发层级重估 —— 否则这种临时弹窗一冒出来，顶栏就会从"被最大化
-        // 窗口遮住"的让位态顶回最前，凭空弹出一条空标签顶栏。
-        // 原目标已失效（应用已退出）时不能死守，继续走下面的清空逻辑。
-        const bool targetAlive =
-            s.hasTarget && s.targetHwnd && IsWindow(s.targetHwnd);
-        if (targetAlive && fg && IsWindow(fg) && !IsTaskbarWindow(fg)) {
-            return;
-        }
-        const bool hadTarget = s.hasTarget || s.targetHwnd != nullptr;
-        s.targetHwnd = nullptr;
-        s.hasTarget = false;
-        s.targetSticky = false;
-        s.targetMaximized = false;
-        s.tabs.clear();
-        s.hoverButton = kHitNone;
-        s.hoverTab = -1;
-        if (s.volumeTargetHwnd != nullptr) {
-            s.volumeTargetHwnd = nullptr;
-            ResolveVolumeSession(s);
-        }
-        // 没有聚焦目标 = 无需让位：退回覆盖态（置顶），并退订移动事件
-        RetargetLocationHook(nullptr);
-        ApplyBarLayer(s, false);
-        if (hadTarget) NotifyDockTargetChanged(nullptr);
+        return;
     }
+
+    // 前台不是应用窗口：原目标仍有效时保持，等下一次应用窗口前台事件。
+    // 桌面 / 任务栏等系统窗口不算应用，原目标消失后按"无聚焦应用"清空。
+    const bool targetAlive =
+        s.hasTarget && s.targetHwnd && IsWindow(s.targetHwnd);
+    if (targetAlive && fg && IsWindow(fg) && !IsTaskbarWindow(fg)) {
+        return;
+    }
+    ClearTarget(s);
 }
 
 // 按钮点击动作
@@ -2004,45 +1947,6 @@ bool IsAppWindowCandidate(HWND hwnd, HWND self, HWND target) {
     return IsSameApplication(hwnd, target);
 }
 
-struct EnumAppWindowsContext {
-    HWND self = nullptr;
-    HWND target = nullptr;
-    std::vector<HWND>* windows = nullptr;
-};
-
-BOOL CALLBACK EnumAppWindowListProc(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<EnumAppWindowsContext*>(lParam);
-    if (!ctx || !ctx->windows) {
-        return TRUE;
-    }
-    if (!IsAppWindowCandidate(hwnd, ctx->self, ctx->target)) {
-        return TRUE;
-    }
-    ctx->windows->push_back(hwnd);
-    return TRUE;
-}
-
-// 目标应用是否还有"看得见、没被最小化"的窗口。
-//
-// 用于区分"最小化该应用的一张窗口"与"最小化该应用的全部窗口"：
-// 前者保持顶栏粘住（不跟随系统自动转移的前台，避免"最小化 A 却操作 B"）；
-// 后者应用已经没有可展示的窗口，粘住毫无意义 —— 顶栏应改跟 Windows
-// 当前聚焦的窗口。
-bool AppHasVisibleWindow(HWND self, HWND target) {
-    std::vector<HWND> windows;
-    EnumAppWindowsContext ctx;
-    ctx.self = self;
-    ctx.target = target;
-    ctx.windows = &windows;
-    EnumWindows(EnumAppWindowListProc, reinterpret_cast<LPARAM>(&ctx));
-    for (HWND w : windows) {
-        if (IsWindow(w) && !IsIconic(w)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 struct EnumTabsContext {
     HWND self = nullptr;
     HWND target = nullptr;
@@ -2562,10 +2466,8 @@ void ToggleMute(AppState& s) {
 
 // ---- 全局鼠标/键盘钩子 ----
 // 用途：1) 点击面板外任意处（含桌面/其他窗口）时收起音量面板；
-//      2) 记录用户"显式"点击 / Alt+Tab 切换窗口的信号，
-//         供目标跟踪区分"系统自动转移焦点"与"用户主动切换窗口"。
+//      2) Alt+Tab 会话起止通知 Dock（切换前恢复挂起应用）。
 constexpr UINT kCloseVolumeMsg = WM_APP + 2;
-constexpr UINT kUserSwitchMsg = WM_APP + 3;  // 用户显式点击/Alt+Tab 其他窗口时通知刷新目标
 HHOOK g_volumeHook = nullptr;
 HWND g_volumeHookHwnd = nullptr;
 
@@ -2573,8 +2475,7 @@ HWND g_volumeHookHwnd = nullptr;
 // 点击 = 展开/收起音量面板。该区域由 Dock 的角部钩子统一吞掉并投递
 // kDockVolumePanelMsg，顶栏自身的 LL 钩子必须跳过它——否则面板打开时
 // 点角区会同时触发"点面板外收起"（kCloseVolumeMsg）与 Dock 的 toggle
-// 消息，造成"收起后立刻又打开"；且角区下方可能恰是应用窗口，
-// 把角区点击记录成"显式切换窗口"会误解除目标粘住。
+// 消息，造成"收起后立刻又打开"。
 constexpr int kTriggerCornerW = 12;  // 逻辑像素（96 DPI 基准）
 constexpr int kTriggerCornerH = 48;
 
@@ -2596,32 +2497,6 @@ LRESULT CALLBACK VolumeLowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam
         // 本钩子收不到），双钩子不会重复 toggle。
         if (s && InTriggerCornerZone(info->pt, *s)) {
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
-        }
-
-        // 记录用户显式点击的顶层窗口（排除顶栏自身与音量面板）
-        HWND clicked = WindowFromPoint(info->pt);
-        if (clicked) {
-            clicked = GetAncestor(clicked, GA_ROOT);
-            if (clicked == hwnd ||
-                (s && s->volumePanelHwnd && clicked == s->volumePanelHwnd)) {
-                clicked = nullptr;
-            }
-        }
-        g_lastClickWindow = clicked;
-
-        // 目标粘住时，用户显式点击其他窗口应立即解除粘住并切换，
-        // 不依赖 WinEvent 事件（事件可能延迟或不触发）
-        if (s && s->targetSticky && clicked &&
-            clicked != s->targetHwnd && IsControlTarget(clicked, hwnd)) {
-            PostMessageW(hwnd, kUserSwitchMsg, 0, 0);
-        } else if (s && s->targetSticky && clicked &&
-                   clicked != s->targetHwnd) {
-            // 落点是"不能当目标"的窗口（套件 Dock/启动台/时钟，或桌面等）：
-            // 用户仍在主动切换应用 —— 置套件切换信号并立即刷新，解除粘住。
-            // 少了这条，最小化目标后从 Dock/启动台切换应用，顶栏会永久
-            // 停留在被最小化的旧目标上。
-            g_suiteClickSwitch = true;
-            PostMessageW(hwnd, kUserSwitchMsg, 0, 0);
         }
 
         if (s && s->volumeOpen) {
@@ -2661,20 +2536,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if ((wParam == WM_SYSKEYDOWN || wParam == WM_KEYDOWN) &&
             info->vkCode == VK_TAB &&
             (GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
-            g_altTabPressed = true;
             g_altTabSessionActive = true;
             // 先于 shell 通知 Dock：Alt+Tab 要切换了，立刻恢复挂起应用。
             // 每次 Tab 都投递（幂等）：Dock 已恢复过的应用不会重复恢复，
             // 同时顺延 Alt+Tab 会话的保护期，覆盖用户按住 Alt 连续循环选择。
             if (HWND dock = g_dockHwnd.load(std::memory_order_relaxed)) {
                 PostMessageW(dock, kDockAltTabMsg, 0, 0);
-            }
-            HWND bar = g_volumeHookHwnd;
-            AppState* s = bar ? reinterpret_cast<AppState*>(
-                GetWindowLongPtrW(bar, GWLP_USERDATA)) : nullptr;
-            // 目标粘住时，Alt+Tab 也立即通知刷新（不依赖 WinEvent）
-            if (s && s->targetSticky) {
-                PostMessageW(bar, kUserSwitchMsg, 0, 0);
             }
         } else if ((wParam == WM_KEYUP || wParam == WM_SYSKEYUP) &&
                    (info->vkCode == VK_MENU || info->vkCode == VK_LMENU ||
@@ -2715,15 +2582,22 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     }
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
-        // 新窗口激活瞬间可能尚未可见（正在创建）：立即按前台处理会
-        // 把目标误清（见 UpdateTarget）。延迟 150ms 等窗口可见后再复查，
-        // 期间保持当前目标不变；复查时仍不可见则继续（见 kMaxTargetRetry）。
+        // 新的前台事件到了：之前为"窗口尚未可见"挂的复查表作废
+        KillTimer(bar, kTargetRetryTimerId);
+        // 新窗口激活瞬间可能尚未可见（正在创建）：延迟 150ms 等窗口可见后
+        // 再复查，期间保持当前目标不变；复查时仍不可见则继续（见
+        // kMaxTargetRetry）。复查用事件句柄，因为此刻
+        // GetForegroundWindow() 可能还没更新。
         if (hwnd && IsWindow(hwnd) && !IsWindowVisible(hwnd)) {
+            s->pendingForegroundHwnd = hwnd;
             s->targetRetryCount = 0;
             SetTimer(bar, kTargetRetryTimerId, 150, nullptr);
             return;
         }
-        UpdateTarget(*s);
+        s->pendingForegroundHwnd = nullptr;
+        // 用事件自带的 hwnd，而不是回调里重读 GetForegroundWindow：
+        // 出上下文事件可能先于系统前台字段更新送达（见 UpdateTarget）。
+        UpdateTarget(*s, hwnd);
         DrawBarAndPresent(*s);
         return;
     }
@@ -2755,7 +2629,7 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     case EVENT_SYSTEM_MAXIMIZEEND:
     case EVENT_SYSTEM_RESTORE:
         if (top == s->targetHwnd || top == GetForegroundWindow()) {
-            UpdateTarget(*s);
+            UpdateTarget(*s, nullptr);
             // 最小化/最大化/还原都会改变目标窗口矩形：重估让位层级
             // （最小化不再占屏面 → 退回覆盖态；最大化通常压住顶栏 → 让位）
             ApplyBarLayer(*s, false);
@@ -2881,8 +2755,6 @@ void UninstallVolumeHook() {
     }
     g_locationHookPid = 0;
     g_volumeHookHwnd = nullptr;
-    g_lastClickWindow = nullptr;
-    g_altTabPressed = false;
     g_altTabSessionActive = false;
 }
 
@@ -3794,7 +3666,7 @@ bool IsCloaked(HWND hwnd) {
 
 // 顶栏当前聚焦目标是否正与顶栏矩形重叠（= 需要让位）。
 // 目标与顶栏同源：就是标签/最小化按钮操作的那个窗口（targetHwnd），
-// 含"目标最小化后粘住"的语义。
+// 也就是 Windows 当前聚焦的窗口。
 // 不占屏面的目标（最小化 / 隐藏 / cloaked / 已销毁）一律视为不重叠：
 // 它们没有可见矩形，顶栏不必为它们让位。
 bool TargetOverlapsBar(AppState& s) {
@@ -3975,7 +3847,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         s->hwnd = hwnd;
         s->dpi = GetWindowDpi(hwnd);
         s->scale = static_cast<float>(s->dpi) / 96.0f;
-        InstallVolumeHook(hwnd); // 常驻全局钩子：显式点击/Alt+Tab 检测 + 面板外点击收起
+        InstallVolumeHook(hwnd); // 常驻全局钩子：面板外点击收起 + Alt+Tab 会话通知
         // 标签刷新不设常驻定时器：WinEvent 事件驱动（见 WinEventProc），
         // 仅挂起态（新建窗口/抢前台）启用 200ms 短轮询、静止时 10s 低频兜底
         ChromeSyncStart(hwnd);   // Chrome 标签同步服务端（扩展连接用）
@@ -4307,7 +4179,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 ForceForegroundWindow(tabHwnd);
                 ApplyTargetInfo(*s, tabHwnd);
-                s->targetSticky = false;
                 DrawBarAndPresent(*s);
             }
             break;
@@ -4486,52 +4357,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
-    case kUserSwitchMsg:
-        // 用户显式点击/Alt+Tab 其他窗口：立即解除粘住并切换目标
-        if (s) {
-            UpdateTarget(*s);
-            DrawBarAndPresent(*s);
-        }
-        return 0;
-
     case kDockFocusMsg: {
-        // Dock 点击"已打开的应用"后显式要求聚焦：这是用户发起的应用切换
-        // （点击发生在套件窗口上，不被目标粘住逻辑视为显式选择），
-        // 直接解除粘住并应用目标，不必等 EVENT_SYSTEM_FOREGROUND。
+        // Dock 点击"已打开的应用"后请求顶栏聚焦该应用窗口：Dock 已经把它
+        // 切到前台，这里直接应用目标可以省掉一拍前台事件的等待；拿不到
+        // 句柄（异步托盘触发）或句柄已失效时，按同一"跟随当前前台"规则
+        // 重新读一次。
         if (!s) {
             return 0;
         }
-        HWND focus = reinterpret_cast<HWND>(lParam);
+        const HWND focus = reinterpret_cast<HWND>(lParam);
         if (focus && IsWindow(focus) && IsControlTarget(focus, hwnd)) {
-            s->targetSticky = false;
-            g_lastClickWindow = nullptr;
-            g_altTabPressed = false;
             ApplyTargetInfo(*s, focus);
         } else {
-            // 无直接句柄（异步托盘触发）或窗口已失效：解除粘住。
-            // 若旧目标仍处于最小化（粘住的根因），仅解粘会在下一次
-            // UpdateTarget 重新粘住它——须一并清空目标，让托盘应用
-            // 窗口出现后由 EVENT_SYSTEM_FOREGROUND 自然接管；旧目标
-            // 正常（非最小化）时保留现状，不制造无谓的标签清空。
-            const bool wasStuck =
-                s->targetSticky && s->targetHwnd && IsWindow(s->targetHwnd) &&
-                IsIconic(s->targetHwnd);
-            s->targetSticky = false;
-            g_lastClickWindow = nullptr;
-            g_altTabPressed = false;
-            if (wasStuck) {
-                s->targetHwnd = nullptr;
-                s->hasTarget = false;
-                s->targetMaximized = false;
-                s->tabs.clear();
-                s->hoverButton = kHitNone;
-                s->hoverTab = -1;
-                if (s->volumeTargetHwnd != nullptr) {
-                    s->volumeTargetHwnd = nullptr;
-                    ResolveVolumeSession(*s);
-                }
-                NotifyDockTargetChanged(nullptr);
-            }
+            UpdateTarget(*s, nullptr);
         }
         DrawBarAndPresent(*s);
         return 0;
@@ -4623,15 +4461,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DrawBarAndPresent(*s);
             }
         } else if (wParam == kTargetRetryTimerId) {
-            // 前台窗口创建中的延迟复查：窗口应已可见
+            // 前台窗口创建中的延迟复查：窗口应已可见。
+            // 用事件当时给出的句柄复查（此刻 GetForegroundWindow 可能还没更新）
             KillTimer(hwnd, kTargetRetryTimerId);
-            UpdateTarget(*s);
+            const HWND pending = s->pendingForegroundHwnd;
+            UpdateTarget(*s, pending);
             DrawBarAndPresent(*s);
             // 前台窗口仍在创建中（不可见）：继续复查，最多 kMaxTargetRetry 次
-            const HWND fg = GetForegroundWindow();
+            const HWND fg = pending ? pending : GetForegroundWindow();
             if (fg && IsWindow(fg) && !IsWindowVisible(fg) &&
                 ++s->targetRetryCount < kMaxTargetRetry) {
                 SetTimer(hwnd, kTargetRetryTimerId, 150, nullptr);
+            } else {
+                s->pendingForegroundHwnd = nullptr;
             }
         } else if (wParam == kTabRefreshDebounceTimerId) {
             // 事件驱动的标签刷新（抖动合并后）
@@ -4682,6 +4524,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // 层级低频自愈：让位态下被别的窗口插队时贴回目标窗口之下；
             // 事件驱动正常时全部幂等判定，不动窗口
             HealBarLayer(*s);
+            // 前台兜底：EVENT_SYSTEM_FOREGROUND 理论上前台一变就来，但出
+            // 上下文事件在消息队列繁忙时可能延迟/丢失；顶栏不能永远停在
+            // 旧应用上，每秒核对一次（GetForegroundWindow 是 O(1) 调用，
+            // 只有确实不一致且新前台是应用窗口时才走完整重算）。
+            {
+                const HWND fgNow = GetForegroundWindow();
+                if (fgNow != s->targetHwnd &&
+                    IsControlTarget(fgNow, s->hwnd)) {
+                    UpdateTarget(*s, fgNow);
+                    DrawBarAndPresent(*s);
+                }
+            }
             // 「保持顶栏」模式：全屏应用（游戏全屏等）进出复核（内部按 2s
             // 节流；模式关闭时是空转的快速返回）
             CheckKeepTopFullscreen(*s, /*force=*/false);
@@ -4831,7 +4685,7 @@ DWORD WINAPI TopbarThreadProc(LPVOID param) {
         return 1;
     }
 
-    UpdateTarget(state);
+    UpdateTarget(state, nullptr);
     DrawBarAndPresent(state);
 
     // Dock 顶栏联动：启动即查询 Dock 当前展开态，联动展开时顶栏以置顶层
