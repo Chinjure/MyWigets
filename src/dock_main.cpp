@@ -103,6 +103,8 @@
 #include <UIAutomationClient.h>  // Win11 XAML 托盘图标触发（UIA Invoke）
 #include <wrl/client.h>          // TrayList 同款 ComPtr 托盘枚举/点击
 #include <tlhelp32.h>
+#include <hidsdi.h>   // 触控板接触状态：RawInput HID + HidP 解析（见「滑动切换」）
+#include <hidpi.h>    // HIDP_VALUE_CAPS / HidP_GetUsageValue（Contact Count）
 #include <objidl.h>  // GDI+ 需要 IStream 等 COM 类型，先于 gdiplus.h 包含
 #include <gdiplus.h>
 
@@ -215,6 +217,7 @@ constexpr UINT_PTR kSuspendTimerId = 6;       // 后台应用：宽限期/延后
 constexpr UINT_PTR kResidualTimerId = 7;      // 关闭后清理：一次性宽限到期
 constexpr UINT_PTR kResidualStartupTimerId = 8;  // 启动 30s 后一次性 sweep
 constexpr UINT_PTR kSwipeTimerId = 9;         // 滑动切换：抬手静默判定（一次性）
+constexpr UINT_PTR kSwipeDropTimerId = 10;    // 滑动切换：接触数下降确认（一次性）
 constexpr ULONGLONG kResidualGraceMs = 5000;    // 可见关闭后等托盘/窗口落定
 constexpr ULONGLONG kResidualStartupSettleMs = 30000;  // 启动 sweep 前的稳定期
 constexpr ULONGLONG kResidualMinProcessAgeMs = 15000;  // 刚启动的 helper 不杀
@@ -247,17 +250,19 @@ constexpr int kSwipeStepDelta = 240;
 // 单次滚轮事件最多推进几格：驱动突发（一次事件带上千增量）时防止选中项
 // 一步跳飞整个 Dock。
 constexpr int kSwipeMaxStepsPerEvent = 3;
-// 「松开双指」没有系统消息，用两个互补信号判定手势结束：
-//   1. 主信号 —— 物理指针动了：Precision Touchpad 在做双指平移时会把指针
-//      冻住，一旦指针移动就说明手指已经离开触控板（抬手后随手一动立刻落定，
-//      不必等超时）。见 FrameTick 的「抬手：指针移动」。
-//   2. 兜底 —— 滚轮事件静默 kSwipeCommitIdleMs：抬手后不动鼠标也能落定。
-// 这个窗口必须远大于「手指停在触摸板上思考」的停顿（早期 260ms 太小，停一下
-// 就打开应用），宁可抬手后多等一会，也不能在用户还在滑的时候抢跑。
-// 注册表 Dock\SwipeCommitMs 可覆盖（200~3000，5s 内生效）。
+// 「松开双指」没有系统消息，判定分两条路：
+//   1. 主路 —— 触摸板接触状态：Precision Touchpad 的 HID 报告带 Contact
+//      Count（usage 0x0D:0x0054），用 RawInput(RIDEV_INPUTSINK) 在后台读。
+//      手指离开（接触数 0）→ 立即落定；手指还按着 → 无论等多久都不落定
+//      （用户口径：不抬手永远不确认）。见「触控板接触状态」一节。
+//   2. 兜底 —— 没有 PTP（外接鼠标/触摸屏/订阅失败）时，滚轮事件静默
+//      kSwipeCommitIdleMs 才落定。注册表 Dock\SwipeCommitMs 可覆盖
+//      （200~3000，5s 内生效）。
 constexpr ULONGLONG kSwipeCommitIdleMs = 800;
-// 指针移动多少像素算「手指已离开触控板」：吸收驱动抖动/触控板噪声。
-constexpr int kSwipeLiftMovePx = 6;
+// 接触数"下降确认"窗口：本机 ASUS PTP 实测从不报 Contact Count=0（两指抬起
+// 只报到 1，且滑动中会 2→1→2 抖一下），所以「手势结束」= 接触数自峰值下降
+// 并稳定这么久。抖动（1 后又回 2）会撤销这次下降，不会误落定。
+constexpr ULONGLONG kSwipeDropConfirmMs = 220;
 
 // 事件驱动消息（WinEvent 回调/注册表监听线程 → 主窗口）
 constexpr UINT kMsgRefresh = WM_APP + 1;   // 窗口集合/托盘状态可能变化，合并刷新
@@ -334,6 +339,10 @@ constexpr UINT kMsgHiddenConfigChanged = WM_APP + 22;
 // lParam = 光标屏幕坐标。钩子负责判定「光标在 Dock 上并吞掉原消息」，
 // 选取/移动光标/打开窗口全部在 UI 线程做（钩子线程只采集，与点击同一原则）。
 constexpr UINT kMsgDockSwipe = WM_APP + 23;
+// ← 测试钩子：注入一次触摸板接触数上报（wParam = 接触数）。只给
+// tests\dock_swipe_test.ps1 用 —— 自动化没法真把手指放上触摸板，又不能为了
+// 测试把真实判定逻辑改松，所以留这个显式入口。真实上报见 HandlePtpRawInput。
+constexpr UINT kMsgPtpTestContact = WM_APP + 24;
 
 // 固定区拖拽重排消息子类型（wParam）
 constexpr WPARAM kDockDragMove = 1;  // 按下后仍在按住 → 移动（UI 自行读取物理光标）
@@ -583,11 +592,21 @@ struct AppState {
     // 方向翻转（注册表 Dock\SwipeInvert）：触控板驱动的水平滚动方向与「自然
     // 滚动」设置因设备而异，方向反了就把它设成 1，无需重新编译。
     bool swipeInvert = false;
-    // 抬手兜底窗口（注册表 Dock\SwipeCommitMs，默认 kSwipeCommitIdleMs）
+    // 抬手兜底窗口（注册表 Dock\SwipeCommitMs，默认 kSwipeCommitIdleMs）：
+    // 只在拿不到触摸板接触状态时使用（非 PTP 设备）。
     ULONGLONG swipeCommitMs = kSwipeCommitIdleMs;
-    // 最近一次滚轮事件时的指针位置：指针一移动即判定「手指已离开触控板」
-    // （双指平移期间 Pointer 被驱动冻住，见 FrameTick 的抬手判定）。
-    POINT swipeCursorAt{};
+    // 触摸板接触数（RawInput HID，见「触控板接触状态」一节）：
+    // -1 = 还没收到报告；0 = 没有手指；>0 = 手指按着。抬手判定只看它。
+    int ptpContacts = -1;
+    bool swipeSawContact = false;   // 本次选取期间见过接触数 > 0
+    bool swipeSilentLogged = false; // 「静默到期但手指还在」只记一条日志
+    int swipeMaxContacts = 0;       // 本次选取期间见过的最大接触数（下降基准）
+    ULONGLONG swipeDropSince = 0;   // 接触数开始低于峰值的时刻（0 = 未下降）
+    // 诊断：滑动选取开始后继续记录一段时间的接触上报（抬手那一帧就落在这段
+    // 里）。只在日志打开时生效，平时零成本（见 HandlePtpRawInput）。
+    ULONGLONG ptpDiagUntil = 0;
+    ULONGLONG ptpDiagLastLog = 0;
+    int ptpDiagLines = 0;
 
     MenuEntry menu[512];
     int menuCount = 0;
@@ -7826,7 +7845,9 @@ void CommitSwipe(AppState& s) {
     s.swipeActive = false;
     s.swipeIndex = static_cast<size_t>(-1);
     s.swipeAccum = 0;
+    s.swipeDropSince = 0;
     KillTimer(s.hwnd, kSwipeTimerId);
+    KillTimer(s.hwnd, kSwipeDropTimerId);
     if (idx >= s.items.size() || !SwipeCandidate(s.items[idx])) return;
 
     // 静默期间光标已被移出 Dock（用户中途放弃/抬手后移开）：不打开任何窗口
@@ -7845,13 +7866,20 @@ void CommitSwipe(AppState& s) {
     SetFrameCadence(s, true);
 }
 
-// 放弃选取（点击/菜单/全屏让位等其它交互抢先时调用）：不打开任何窗口。
+// 放弃选取（点击/菜单/全屏让位/光标离开 Dock 等其它交互抢先时调用）：
+// 不打开任何窗口。
 void CancelSwipe(AppState& s) {
     if (!s.swipeActive) return;
     s.swipeActive = false;
     s.swipeIndex = static_cast<size_t>(-1);
     s.swipeAccum = 0;
+    s.swipeSawContact = false;
+    s.swipeDropSince = 0;
     KillTimer(s.hwnd, kSwipeTimerId);
+    KillTimer(s.hwnd, kSwipeDropTimerId);
+    Logf(L"[滑动切换] 取消选取（未打开任何窗口）");
+    s.needsRedraw = true;
+    SetFrameCadence(s, true);  // 选中圈要擦掉
 }
 
 // 水平滚轮处理（钩子 kMsgDockSwipe 与窗口 WM_MOUSEHWHEEL 共用）。
@@ -7896,21 +7924,191 @@ void HandleSwipeWheel(AppState& s, int delta) {
         }
         if (!s.swipeActive) {
             s.swipeActive = true;
-            Logf(L"[滑动切换] 开始：delta=%d 方向=%d 候选=%zu 项",
-                 delta, sign, SwipeCandidates(s).size());
+            // 本次选取开始时手指一定在板上（滚动事件就是它产生的）；但若
+            // 接触上报还没到，就用最近一次已知的接触数作为初始判断。
+            s.swipeSawContact = s.ptpContacts > 0;
+            s.swipeSilentLogged = false;
+            s.ptpDiagLines = 0;  // 每次选取一份独立的上报记录（诊断用）
+            // 接触数基准：两指手势从 >=2 开始；起点就报 1 的设备也留出下降空间
+            s.swipeMaxContacts = s.ptpContacts > 0 ? s.ptpContacts : 1;
+            s.swipeDropSince = 0;
+            KillTimer(s.hwnd, kSwipeDropTimerId);
+            Logf(L"[滑动切换] 开始：delta=%d 方向=%d 候选=%zu 项 接触=%d",
+                 delta, sign, SwipeCandidates(s).size(), s.ptpContacts);
         }
         SetFrameCadence(s, true);  // 空闲已停帧：选中圈要重绘
     } else if (!s.swipeActive) {
         return;  // 还没走满一格、也没在选取中：无事可做
     }
-    // 抬手判定之一：记下本事件的指针位置，FrameTick 一旦发现指针移动就判定
-    // 手指已离开触控板（双指平移期间驱动把指针冻住），立即落定。
-    s.swipeCursorAt = cp;
-    // 抬手判定之二（兜底）：每个被接管的事件都重置一次性定时器（含没走满一格
-    // 的慢滑），静默 s.swipeCommitMs 才落定 —— 手指停在板上思考不会抢跑。
+    // 兜底：拿不到触摸板接触状态时，静默 s.swipeCommitMs 才落定。
+    // 有接触上报时这个定时器到点也不会落定，只记一条日志（见 WM_TIMER）。
+    s.ptpDiagUntil = GetTickCount64() + 4000;  // 诊断窗口：抬手帧记录
     KillTimer(s.hwnd, kSwipeTimerId);
     SetTimer(s.hwnd, kSwipeTimerId,
              static_cast<UINT>(s.swipeCommitMs), nullptr);
+}
+
+// ===== 触控板接触状态（RawInput HID）：给「抬手」一个真正的依据 =====
+//
+// 为什么需要它：双指滑动结束时系统不发任何"手势结束"消息。之前用「多久没有
+// 滚轮事件」当抬手，两个方向都判错 —— 手指停在板上（事件偶尔静默）会被当成
+// 抬手，而手指按着不动（事件一直静默）又会一直不落定。用户的要求是
+// 「离开触摸板才确认，不抬手永远不确认」，这必须知道接触状态本身。
+//
+// Precision Touchpad 的 HID 报告里就有 Contact Count（usage page 0x0D /
+// usage 0x54，本机 ASUS ASCP1200 是 report ID 0x54、4 bit、在顶层集合）。
+// 用 RawInput 的 RIDEV_INPUTSINK 订阅 usage 0x0D/0x05，Dock 这种永不获得
+// 焦点的分层窗也能在后台收到报告：接触数 > 0 = 手指按着，报告变成 0 = 抬手。
+// 只有"0"才落定；不抬手无论等多久都不落定。
+//
+// 没有 PTP（外接鼠标/触摸屏/订阅失败）时退回静默兜底（kSwipeCommitIdleMs），
+// 功能不至于彻底失效。
+struct PtpContactInput {
+    HANDLE device = nullptr;             // 已缓存的 PTP 设备（RawInput hDevice）
+    PHIDP_PREPARSED_DATA preparsed = nullptr;
+    bool subscribed = false;             // RegisterRawInputDevices 成功
+    bool sawReport = false;              // 收到过能解析出 Contact Count 的报告
+};
+PtpContactInput g_ptp;
+
+// 订阅触摸板的 HID 输入报告（后台接收）。失败不致命：退回静默兜底。
+bool SubscribePtpContactInput(HWND hwnd) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x0D;  // Digitizer
+    rid.usUsage = 0x05;      // Touch Pad
+    // INPUTSINK：没有焦点也要收（Dock 是 WS_EX_NOACTIVATE，永不激活）
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = hwnd;
+    g_ptp.subscribed = RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE;
+    Logf(L"[滑动切换] 触摸板接触上报订阅：%ls（RegisterRawInputDevices err=%lu）",
+         g_ptp.subscribed ? L"OK" : L"FAIL", GetLastError());
+    return g_ptp.subscribed;
+}
+
+// 按设备缓存 preparsed data（RIDI_PREPARSEDDATA 由调用方分配缓冲）
+PHIDP_PREPARSED_DATA PreparsedForDevice(HANDLE dev) {
+    if (!dev) return nullptr;
+    if (g_ptp.device == dev) return g_ptp.preparsed;
+    UINT bytes = 0;
+    if (GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, nullptr, &bytes) != 0 ||
+        bytes == 0) {
+        return nullptr;
+    }
+    auto* pp = static_cast<PHIDP_PREPARSED_DATA>(std::malloc(bytes));
+    if (!pp) return nullptr;
+    if (GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, pp, &bytes) != bytes) {
+        std::free(pp);
+        return nullptr;
+    }
+    HIDP_CAPS caps{};
+    if (HidP_GetCaps(pp, &caps) != HIDP_STATUS_SUCCESS || caps.UsagePage != 0x0D ||
+        caps.Usage != 0x05) {
+        std::free(pp);  // 不是触摸板（触摸屏等）→ 不接管
+        return nullptr;
+    }
+    if (g_ptp.preparsed) std::free(g_ptp.preparsed);
+    g_ptp.device = dev;
+    g_ptp.preparsed = pp;
+    return pp;
+}
+
+// 接触数变化：两指手势结束（接触数自峰值下降并稳定片刻，或直接归零）→ 立即
+// 落定；手指还按着（接触数仍在峰值）→ 永不落定 —— 用户口径：不抬手不确认。
+void OnPtpContactCount(AppState& s, int contacts) {
+    const int prev = s.ptpContacts;
+    s.ptpContacts = contacts;
+    if (contacts > 0) s.swipeSawContact = true;
+    if (contacts != prev && s.swipeActive) {
+        Logf(L"[滑动切换] 接触数 %d → %d（%ls）", prev, contacts,
+             contacts > 0 ? L"手指在板上" : L"已离开触摸板");
+    }
+    if (!s.swipeActive) return;
+
+    // 归零：标准 PTP 的抬手帧，最干净的证据
+    if (contacts == 0) {
+        Logf(L"[滑动切换] 手指离开触摸板（接触 0）→ 落定");
+        CommitSwipe(s);
+        return;
+    }
+    // 出现更高的接触数：峰值上移，撤销进行中的"下降"
+    if (contacts > s.swipeMaxContacts) {
+        s.swipeMaxContacts = contacts;
+        s.swipeDropSince = 0;
+        KillTimer(s.hwnd, kSwipeDropTimerId);
+        return;
+    }
+    // 低于峰值：可能是抬手，也可能只是驱动抖动（实测滑动中会 2→1→2）。
+    // 第一次看到时起算，确认窗口内没回到峰值才落定。
+    if (contacts < s.swipeMaxContacts) {
+        if (s.swipeDropSince == 0) {
+            s.swipeDropSince = GetTickCount64();
+            KillTimer(s.hwnd, kSwipeDropTimerId);
+            SetTimer(s.hwnd, kSwipeDropTimerId,
+                     static_cast<UINT>(kSwipeDropConfirmMs), nullptr);
+        }
+        return;
+    }
+    // 回到峰值：撤销下降（刚才只是抖动）
+    if (s.swipeDropSince != 0) {
+        s.swipeDropSince = 0;
+        KillTimer(s.hwnd, kSwipeDropTimerId);
+        Logf(L"[滑动切换] 接触数回到峰值 %d → 撤销下降（抖动，不落定）",
+             s.swipeMaxContacts);
+    }
+}
+
+// WM_INPUT：从 RAWHID 里取 Contact Count（只认触摸板设备）
+void HandlePtpRawInput(AppState& s, LPARAM lParam) {
+    if (!g_ptp.subscribed) return;
+    const HRAWINPUT raw = reinterpret_cast<HRAWINPUT>(lParam);
+    UINT size = 0;
+    // 注意：pData=NULL 的这次调用成功时返回值就是 0（只回填大小），不能用
+    // 返回值判断失败 —— 只认 size；真正的校验在第二次调用的 got==size。
+    GetRawInputData(raw, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
+    if (size == 0 || size > 256) return;  // 触摸板报告 43 字节，超长的忽略
+    BYTE buf[256];
+    const UINT got =
+        GetRawInputData(raw, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER));
+    if (got == 0 || got != size) return;
+    auto* ri = reinterpret_cast<RAWINPUT*>(buf);
+    if (ri->header.dwType != RIM_TYPEHID) return;
+    const RAWHID& hid = ri->data.hid;
+    if (hid.dwSizeHid == 0 || hid.dwCount == 0) return;
+    PHIDP_PREPARSED_DATA pp = PreparsedForDevice(ri->header.hDevice);
+    if (!pp) return;
+    for (DWORD k = 0; k < hid.dwCount; ++k) {
+        // bRawData 是 const BYTE*：HidP 的 Report 参数要可写指针，但函数不会
+        // 修改报告内容，这里只做去 const。
+        BYTE* report = const_cast<BYTE*>(hid.bRawData) +
+                       static_cast<size_t>(k) * hid.dwSizeHid;
+        ULONG contacts = 0;
+        // linkCollection=0：Contact Count 在顶层集合（见 probe_ptp_hid 输出）
+        const NTSTATUS st =
+            HidP_GetUsageValue(HidP_Input, 0x0D, 0, 0x54, &contacts, pp,
+                               reinterpret_cast<PCHAR>(report),
+                               hid.dwSizeHid);
+
+        // 诊断：滑动选取期间把每帧上报记一行 —— 抬手到底有没有 Contact
+        // Count=0 那一帧，只能靠这份记录回答（本机实测从不报 0，抬手只到 1）。
+        // 限频 100ms、每次选取最多 80 行，避免刷爆日志。
+        const ULONGLONG now = GetTickCount64();
+        if (s.swipeActive && s.ptpDiagLines < 80 &&
+            now - s.ptpDiagLastLog >= 100) {
+            s.ptpDiagLastLog = now;
+            ++s.ptpDiagLines;
+            Logf(L"[接触] id=0x%02X size=%u parse=%ls contact=%ld "
+                 L"bytes=%02X %02X %02X %02X %02X %02X",
+                 report[0], hid.dwSizeHid,
+                 st == HIDP_STATUS_SUCCESS ? L"ok" : L"FAIL",
+                 st == HIDP_STATUS_SUCCESS ? static_cast<long>(contacts) : -1L,
+                 report[0], report[1], report[2], report[3], report[4],
+                 report[5]);
+        }
+
+        if (st != HIDP_STATUS_SUCCESS) continue;
+        g_ptp.sawReport = true;
+        OnPtpContactCount(s, static_cast<int>(contacts));
+    }
 }
 
 void CloseAllWindowsOf(DockItem& item) {
@@ -8790,25 +8988,6 @@ void DoPoll(AppState& s) {
 void FrameTick(AppState& s) {
     HealMinimizedSuiteWindows();  // 保底（事件路径之外的兜底检查）
 
-    // 滑动选取的「抬手」主判定：物理指针一动就说明手指已经离开触控板。
-    // Precision Touchpad 在做双指平移时会把指针冻住（滚动与指针移动互斥），
-    // 所以「滚轮事件还在来、指针却动了」= 手势已结束；抬手后随手一动立即
-    // 落定，不必等 s.swipeCommitMs 的静默兜底。反过来，手指停在板上思考
-    // （事件静默但指针没动）不会命中这里 —— 早期只靠 260ms 静默判定，
-    // 停一下就把应用打开了。
-    if (s.swipeActive) {
-        POINT cp{};
-        GetCursorPos(&cp);
-        const int dx = cp.x - s.swipeCursorAt.x;
-        const int dy = cp.y - s.swipeCursorAt.y;
-        if (dx * dx + dy * dy >
-            kSwipeLiftMovePx * kSwipeLiftMovePx) {
-            Logf(L"[滑动切换] 指针移动(%d,%d) → 判定手指已离开触控板，落定",
-                 dx, dy);
-            CommitSwipe(s);
-        }
-    }
-
     // 自动收起动画：收起 = 窗口向下滑出屏幕底边，展开 = 从屏幕底边升起
     // （缓动收敛；菜单打开期间保持展开以便操作）
     {
@@ -8870,12 +9049,9 @@ void FrameTick(AppState& s) {
 
     // 动画/弹跳收敛后即停帧（零唤醒）；状态翻转由事件路径踢帧重启。
     // 拖拽重排期间帧驱动必须持续：插入位/幽灵槽随光标实时更新。
-    // 滑动选取期间同样必须持续：抬手主判定（指针是否移动）就在帧上做，
-    // 停帧会让「抬手后随手一动」落到静默兜底上，白等 800ms。
     SetFrameCadence(s, animating || collapseAnimating ||
                            !s.pendingLaunches.empty() ||
-                           s.dragPhase == DockDragPhase::Dragging ||
-                           s.swipeActive);
+                           s.dragPhase == DockDragPhase::Dragging);
 }
 
 // 配置轮询（2s）：把注册表里被外部改动过的 Dock 配置拉回来。
@@ -9227,6 +9403,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         const bool stillInZone = PointInDockOrStrip(cp);
                         const bool collapseIt =
                             topExit || leftExit || rightExit || !stillInZone;
+                        // 光标离开 Dock 有效区：未落定的滑动选取一并取消
+                        // （Dock 随即收起，选中圈没必要留在屏幕外等人抬手）
+                        if (collapseIt && s->swipeActive) CancelSwipe(*s);
                         Logf(L"[钩子] 离开有效区 光标=(%d,%d) win=(%d,%d..%d,%d) "
                              L"上=%d 左=%d 右=%d 仍区内=%d 拖拽=%d → %ls",
                              cp.x, cp.y, wr.left, wr.top, wr.right, wr.bottom,
@@ -9258,6 +9437,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+
+        // 测试钩子：注入一次接触数上报（见 kMsgPtpTestContact）。
+        case kMsgPtpTestContact:
+            OnPtpContactCount(*s, static_cast<int>(wParam));
+            return 0;
+
+        // 触摸板接触上报（RawInput HID）：只用来判断「手指是否还按在板上」，
+        // 抬手（接触数 0）即落定。必须交给 DefWindowProc 让系统清理缓冲，
+        // 所以这里 break 到末尾的默认处理。
+        case WM_INPUT:
+            HandlePtpRawInput(*s, lParam);
+            break;
 
         // 触控板双指左右滑动（低层钩子拦截的水平滚轮）：wParam = 带符号 delta，
         // 选取/移动光标/打开窗口都在 UI 线程执行（钩子只采集，与点击同一原则）。
@@ -9461,9 +9652,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, kTooltipTimerId);
                 SetFrameCadence(*s, true);
             } else if (wParam == kSwipeTimerId) {
-                // 滑动事件静默到期 = 双指已松开：落定选中项并打开其窗口
+                // 兜底计时到期：有触摸板接触上报时它只是「等抬手」的复核点，
+                // 绝不落定 —— 手指按着不动再久也不能替用户确认（用户口径：
+                // 不抬手永远不确认）。真的抬手由 Contact Count=0 的报告立即
+                // 落定，见 OnPtpContactCount。
                 KillTimer(hwnd, kSwipeTimerId);
-                CommitSwipe(*s);
+                if (s->swipeActive && s->swipeSawContact) {
+                    if (!s->swipeSilentLogged) {
+                        s->swipeSilentLogged = true;
+                        Logf(L"[滑动切换] 静默到期但手指仍在触摸板上（接触=%d）"
+                             L" → 不落定，等抬手",
+                             s->ptpContacts);
+                    }
+                } else {
+                    // 本次选取期间没见过手指接触（外接鼠标滚轮/触摸屏/非 PTP）：
+                    // 沿用静默兜底，否则这类输入永远无法落定。
+                    CommitSwipe(*s);
+                }
+            } else if (wParam == kSwipeDropTimerId) {
+                // 接触数下降确认窗口到期：仍低于峰值 = 两指手势确实结束了
+                // （本机 PTP 抬手只报 1、不报 0，见 kSwipeDropConfirmMs 注释）
+                KillTimer(hwnd, kSwipeDropTimerId);
+                if (s->swipeActive && s->swipeDropSince != 0 &&
+                    s->ptpContacts < s->swipeMaxContacts) {
+                    Logf(L"[滑动切换] 接触数 %d → %d 持续 %llums → 手势结束，落定",
+                         s->swipeMaxContacts, s->ptpContacts,
+                         static_cast<unsigned long long>(
+                             GetTickCount64() - s->swipeDropSince));
+                    CommitSwipe(*s);
+                }
             }
             return 0;
 
@@ -9625,6 +9842,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, kResidualTimerId);
             KillTimer(hwnd, kResidualStartupTimerId);
             KillTimer(hwnd, kSwipeTimerId);  // 滑动切换：未落定的选取不再落定
+            KillTimer(hwnd, kSwipeDropTimerId);
             StopResidualWorker();
             // 退出前恢复所有自己挂起的进程。
             g_suspender.ResumeAll();
@@ -9776,6 +9994,8 @@ DWORD WINAPI DockThreadProc(LPVOID param) {
     ReloadHiddenAppsConfig(s);
 
     DragAcceptFiles(s.hwnd, TRUE);
+    // 触摸板接触状态：滑动切换的「抬手」判定依据（失败则退回静默兜底）
+    SubscribePtpContactInput(s.hwnd);
 
     s.uiFont = new Font(L"Microsoft YaHei UI",
                         static_cast<REAL>(MulDiv(12, s.dpi, 96)),

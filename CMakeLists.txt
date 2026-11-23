@@ -49,6 +49,7 @@ target_link_libraries(MyWigets PRIVATE
     uiautomationcore
     comctl32
     Mmdevapi
+    hid
 )
 
 # 一次性提权清理助手：只由用户显式运行，用于停止 LocalSystem 应用服务。

@@ -65,7 +65,7 @@ if ($Configuration -eq 'Release') {
 $srcNames = $sources | ForEach-Object { '"' + $_ + '"' }
 $srcList = $srcNames -join ' '
 
-$libs = 'gdiplus.lib user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib ws2_32.lib uuid.lib version.lib propsys.lib dwmapi.lib uiautomationcore.lib comctl32.lib Mmdevapi.lib'
+$libs = 'gdiplus.lib user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib ws2_32.lib uuid.lib version.lib propsys.lib dwmapi.lib uiautomationcore.lib comctl32.lib Mmdevapi.lib hid.lib'
 
 $clLine = "cl /nologo /std:c++17 /EHsc $optim /W4 /permissive- /utf-8 $defs /Fe:`"$exe`" $srcList `"$res`" /link /SUBSYSTEM:WINDOWS $libs"
 
