@@ -51,6 +51,13 @@
 //      因此本模式下顶栏与最大化窗口天然不重叠；
 //      全屏应用（游戏全屏 / 全屏视频 / 演示模式，判定见 fullscreen_guard.h）
 //      占用本屏时顶栏整体隐藏，退出全屏自动恢复。
+//   9. 左上角音量按钮展开「应用音量」面板：用 Core Audio 枚举默认播放设备上的
+//      全部音频会话，按应用（进程 exe）归并后列出**当前所有正在播放声音的
+//      应用**（含系统声音、Chrome 等把音频放在渲染子进程里的多进程应用），
+//      每个应用一行滑条，可单独调节该应用的音量；点击行首图标切换该应用静音。
+//      面板展开期间以 800ms 短间隔刷新列表（新应用开始出声自动出现、停止出声
+//      自动消失），关闭即停（零轮询）。不再跟随"当前聚焦窗口"——一台机器上
+//      同时出声的应用可以有很多个，逐个调才是音量合成器的语义。
 
 #ifndef UNICODE
 #define UNICODE
@@ -70,6 +77,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>          // SHGetFileInfo / IImageList：应用音量面板的图标
+#include <commoncontrols.h>  // IImageList 完整定义（SHIL_JUMBO 大图标列表）
 #include <dwmapi.h>  // 扩展边框：填充窗口时补偿不可见边缘（否则四周漏缝）
 #include <objidl.h>  // GDI+ 需要 IStream 等 COM 类型，先于 gdiplus.h 包含
 #include <gdiplus.h>
@@ -162,19 +171,21 @@ constexpr float kTabDragSwapRatio = 0.2f;
 // 方向一反就回，不需要再往回拖 80% 的距离。注意这是"覆盖比例"，不是拖动距离。
 constexpr float kTabDragReturnRatio = 0.8f;
 
-// 左上角音量按钮与展开面板
+// 左上角音量按钮与展开的「应用音量」面板
 constexpr int kVolumeButtonW = 46;      // 音量按钮宽度（与窗口控制按钮一致，便于点击）
-constexpr int kVolumePanelW = 260;      // 展开的音量面板宽度
-constexpr int kVolumePanelH = 60;       // 展开的音量面板高度
+constexpr int kVolumePanelW = 380;      // 展开的面板宽度（96 DPI 基准）
+constexpr int kVolumeHeaderH = 30;      // 面板标题栏高度（"应用音量" + 应用数）
+constexpr int kVolumeRowH = 40;         // 每个应用行的高度
+constexpr int kVolumePanelPad = 12;     // 面板左右内边距
+constexpr int kVolumeMaxRows = 10;      // 最多同时显示的应用行数（更多时滚轮滚动）
+constexpr int kVolumeEmptyH = 46;       // 没有应用在播放声音时的占位行高
+constexpr int kVolumeIconSize = 24;     // 应用图标边长
 constexpr int kVolumePanelMargin = 2;   // 按键/面板贴合左上角的小边距
-constexpr int kMuteButtonW = 30;        // 面板内静音按钮宽度
-constexpr UINT kVolumeApplyDelayMs = 40;
-// 目标进程尚无音频会话时的补解析轮询：应用可能先无声（如浏览器未播放任何东西），
-// 之后才开始出声（如开始播放视频）。仅在音量面板展开期间以 1.5s 短间隔轮询，
-// 面板关闭即停（零轮询）：音量调节只能在面板内进行，打开面板瞬间会补解析一次；
-// 解析成功即停。
-constexpr UINT_PTR kVolumeRetryTimerId = 6;
-constexpr UINT kVolumeRetryMs = 1500;
+// 面板展开期间刷新应用列表：新应用开始出声自动出现、停止出声自动消失。
+// 仅在面板展开期间以 800ms 短间隔轮询，面板关闭即停（零轮询）；
+// 拖动某行滑条期间跳过刷新，避免把用户正在调的值顶回去。
+constexpr UINT_PTR kAudioRefreshTimerId = 6;
+constexpr UINT kAudioRefreshMs = 800;
 // 挂起态短轮询：右键新建窗口待插入 / 抢前台重试期间每 200ms 刷新一次，
 // 状态结束即停（不常驻）
 constexpr UINT_PTR kTabRefreshTimerId = 1;
@@ -225,7 +236,7 @@ constexpr int kQuickSettingsCardInsetBase = 8;
 // lParam = 目标窗口 HWND;0 = 无直接句柄(异步托盘触发),由顶栏重读当前前台。
 // 与 dock_main.cpp 的 kMsgTopBarFocus 同值。
 constexpr UINT kDockFocusMsg = WM_APP + 12;
-// 屏幕左上角触发角点击:展开/收起音量面板(当前目标应用的音量)。
+// 屏幕左上角触发角点击:展开/收起应用音量面板(所有正在播放声音的应用)。
 // 与 dock_main.cpp 的 kMsgTopBarVolumePanel 同值。
 constexpr UINT kDockVolumePanelMsg = WM_APP + 13;
 // Dock 顶栏联动：Dock 开启自动收起时，顶栏层级跟随 Dock 展开/收起 ——
@@ -299,14 +310,19 @@ constexpr long kChromeSyncAcceptPollUs = 1000 * 1000;
 
 enum ButtonHit {
     kHitNone = -1,
-    kHitVolume = 3,      // 左上角音量按钮（展开/收起）
-    kHitMute = 4,        // 面板内静音开关
-    kHitSlider = 5,      // 面板内音量滑条
+    kHitVolume = 3,      // 左上角音量按钮（展开/收起应用音量面板）
     kHitMinimize = 0,
     kHitMaximize = 1,
     kHitClose = 2,
     kHitTab = 6,        // Chrome 风格标签区域
     kHitClock = 7,      // 最小化键左侧的 Win11 风格时钟（时间/日期）
+};
+
+// 应用音量面板内一行的可点击部位（行 = 一个正在播放声音的应用）
+enum AudioRowPart {
+    kAudioPartNone = 0,
+    kAudioPartMute = 1,    // 行首应用图标：切换该应用静音
+    kAudioPartSlider = 2,  // 行尾音量滑条：拖动/点击调节该应用音量
 };
 
 struct TabInfo {
@@ -320,6 +336,43 @@ struct TabInfo {
     int chromeTabId = 0;
     bool chromeActive = false;
     bool chromePinned = false;
+};
+
+// 一个音频会话（Core Audio）。同一应用往往有多个会话：Chrome 的每个标签页
+// 音频都在独立渲染进程里，Windows 音量合成器按应用把它们并成一条。
+struct AudioSessionRef {
+    ComPtr<ISimpleAudioVolume> volume;
+    bool active = false;   // AudioSessionStateActive：当前确实在出声
+};
+
+// 「应用音量」面板里的一行 = 一个正在播放声音的应用（按进程 exe 归并）
+struct AudioAppEntry {
+    std::wstring key;      // 分组键：exe 全路径小写；系统声音为 ":system"
+    std::wstring exePath;  // 原始 exe 路径（取图标 / 显示名；系统声音为空）
+    std::wstring name;     // 显示名：FileDescription → exe 基名 → "应用 (PID n)"
+    DWORD pid = 0;         // 代表进程（首个会话的 PID；系统声音为 0）
+    std::vector<AudioSessionRef> sessions;  // 该应用的全部会话（含暂时无声的）
+    float volume = 1.0f;   // 组内各会话音量的平均值（滑条位置）
+    bool muted = false;    // 组内会话是否全部静音
+};
+
+// 应用音量面板的几何（全部为设备像素）
+struct AudioPanelLayout {
+    int width = 0;
+    int height = 0;
+    int headerHeight = 0;
+    int rowHeight = 0;
+    int visibleRows = 0;   // 当前一屏能显示的行数
+    int firstRow = 0;      // 列表滚动偏移（audioApps 下标）
+    RectF panel;           // (0,0,width,height)
+    RectF header;          // 标题栏
+    RectF body;            // 行区域
+};
+
+// 面板命中的一行与部位
+struct AudioPanelHit {
+    int row = -1;                 // audioApps 下标（-1 = 未命中行）
+    int part = kAudioPartNone;    // kAudioPart*
 };
 
 struct AppState {
@@ -438,21 +491,22 @@ struct AppState {
     HWND pendingForegroundHwnd = nullptr;
     int targetRetryCount = 0;   // 前台窗口创建中不可见的复查次数
 
-    // ---- 音量调节（类似 Windows 音量合成器，控制前台窗口所在进程）----
-    bool volumeOpen = false;             // 音量面板是否展开
-    bool volumeReady = false;            // 是否有可控制的有效前台会话
-    bool volumeDragging = false;         // 正在拖动滑条
-    bool volumeHoverMute = false;        // 悬停在静音按钮上
-    bool volumeHoverSlider = false;      // 悬停在滑条上
-    float volumeValue = 0.0f;            // 0..1 目标进程当前音量
-    bool volumeMuted = false;            // 目标进程是否静音
-    DWORD volumePid = 0;                 // 当前目标进程 PID
-    ComPtr<ISimpleAudioVolume> volumeSession;  // 解析到的目标音频会话
-    DWORD volumeSessionPid = 0;          // volumeSession 对应的 PID
-    HWND volumeTargetHwnd = nullptr;     // 已为其解析会话的目标窗口
+    // ---- 应用音量面板（左上角按钮展开：列出所有正在播放声音的应用）----
+    bool volumeOpen = false;             // 面板是否展开
+    bool volumeDragging = false;         // 正在拖动某行的音量滑条
+    int volumeDragRow = -1;              // 拖动中的行（audioApps 下标）
+    int volumeHoverRow = -1;             // 悬停的行（audioApps 下标）
+    int volumeHoverPart = kAudioPartNone;  // 悬停部位（AudioRowPart）
+    int volumeScroll = 0;                // 列表滚动偏移（行）
+    std::vector<AudioAppEntry> audioApps;  // 当前正在播放声音的应用（按名排序）
+    // 应用图标缓存（key = AudioAppEntry::key）：nullptr 表示提取失败，
+    // 同样缓存，避免每次重绘都去问 Shell
+    std::unordered_map<std::wstring, Gdiplus::Bitmap*> audioIcons;
 
     // 独立的音量面板窗口（顶栏保持 40px 高度，避免窗口矩形变化干扰其他组件/窗口）
     HWND volumePanelHwnd = nullptr;
+    int panelPxW = 0;                    // 面板位图尺寸（设备像素）
+    int panelPxH = 0;
     HDC panelHdcMem = nullptr;
     HBITMAP panelHbmDib = nullptr;
     HBITMAP panelHbmOld = nullptr;
@@ -563,7 +617,7 @@ void ComputeButtonRects(AppState& s,
     float bw = kButtonWidthBase * s.scale;
     float gap = kButtonGap * s.scale;
     const float top = 0.0f;
-    // 窗口控制按钮只占顶栏高度（下面还有音量面板时会变高）
+    // 窗口控制按钮只占顶栏高度（应用音量面板是独立窗口，不影响这里）
     const float h = static_cast<float>(MulDiv(kBaseTabHeight, s.dpi, 96));
 
     closeRect.X = s.width - bw;
@@ -938,8 +992,6 @@ bool IsControlTarget(HWND hwnd, HWND self) {    if (!hwnd || hwnd == self) {
     return true;
 }
 
-void ResolveVolumeSession(AppState& s);  // 前置声明（定义在前台窗口轮询之后）
-bool ProcessTreeContains(DWORD rootPid, DWORD sessionPid);  // 前置声明（定义在下方）
 bool RefreshTabs(AppState& s);             // 前置声明（定义在下方）
 int HitTestTab(AppState& s, int x, int y); // 前置声明（定义在下方）
 // 拖动标签重排相关（定义在下方）
@@ -964,9 +1016,6 @@ int BarHeight(AppState& s);
 int BarAreaHeight(AppState& s);
 int WindowHeight(AppState& s);
 void VolumeButtonRect(AppState& s, RectF& r);
-void VolumePanelInner(AppState& s, RectF& panel, RectF& mute, RectF& track);
-void ApplyVolume(AppState& s, float value);
-void ToggleMute(AppState& s);
 void DrawBarAndPresent(AppState& s);        // 前置声明（定义在下方）
 // 顶栏层级：默认只不遮挡当前聚焦窗口（见文件头说明），定义在下方
 bool TargetOverlapsBar(AppState& s);
@@ -978,17 +1027,16 @@ bool CheckKeepTopFullscreen(AppState& s, bool force);
 void RetargetLocationHook(HWND target);
 void SetVolumeOpen(AppState& s, bool open);
 
-// 独立音量面板窗口相关前置声明
+// 应用音量面板：绘制与窗口（定义在下方）
+void AddRoundedRectPath(GraphicsPath& path, const RectF& r, float radius);
 void DrawButtonHover(Graphics& g, const RectF& r, ButtonHit hit, int hover);
 void DrawVolumeGlyph(Graphics& g, const RectF& r, float scale, const Color& col,
                      bool muted);
-void DrawVolumePercent(Graphics& g, AppState& s, const RectF& r, float value,
-                       bool ready);
-void AddRoundedRectPath(GraphicsPath& path, const RectF& r, float radius);
-void DrawVolumePanelContent(Graphics& g, AppState& s);
-void PresentVolumePanel(AppState& s);
 void ShowVolumePanel(AppState& s);
 void HideVolumePanel(AppState& s);
+void RedrawAudioPanel(AppState& s);
+bool AnyAudioAppMuted(AppState& s);
+bool RefreshAudioApps(AppState& s);
 
 // 通知 Dock：顶栏焦点窗口变了。Dock 的未聚焦应用挂起以顶栏目标为准；
 // 没有这条消息，Dock 只能等 2s 保底，切换应用时会多冻结旧应用两秒。
@@ -999,19 +1047,13 @@ void NotifyDockTargetChanged(HWND target) {
                  reinterpret_cast<LPARAM>(target));
 }
 
-// 把某个窗口设为当前目标并刷新最大化状态、音量会话与 Chrome 标签
+// 把某个窗口设为当前目标并刷新最大化状态与 Chrome 标签
 void ApplyTargetInfo(AppState& s, HWND hwnd) {
     const bool hadTarget = s.hasTarget;
     const HWND previous = s.targetHwnd;
     s.targetHwnd = hwnd;
     s.hasTarget = true;
     s.targetMaximized = IsZoomed(hwnd) != FALSE;
-
-    // 目标窗口变化时重新解析其进程的音频会话，供音量面板使用
-    if (s.targetHwnd != s.volumeTargetHwnd) {
-        s.volumeTargetHwnd = s.targetHwnd;
-        ResolveVolumeSession(s);
-    }
 
     // 刷新 Chrome 风格标签：显示该应用打开的全部窗口
     RefreshTabs(s);
@@ -1024,7 +1066,7 @@ void ApplyTargetInfo(AppState& s, HWND hwnd) {
     if (!hadTarget || previous != hwnd) NotifyDockTargetChanged(hwnd);
 }
 
-// 清空聚焦目标：标签、音量会话与让位层级一并复位。
+// 清空聚焦目标：标签与让位层级一并复位（音量面板与此无关，不受影响）。
 void ClearTarget(AppState& s) {
     const bool hadTarget = s.hasTarget || s.targetHwnd != nullptr;
     s.targetHwnd = nullptr;
@@ -1033,10 +1075,6 @@ void ClearTarget(AppState& s) {
     s.tabs.clear();
     s.hoverButton = kHitNone;
     s.hoverTab = -1;
-    if (s.volumeTargetHwnd != nullptr) {
-        s.volumeTargetHwnd = nullptr;
-        ResolveVolumeSession(s);
-    }
     // 没有聚焦目标 = 无需让位：退回覆盖态（置顶），并退订移动事件
     RetargetLocationHook(nullptr);
     ApplyBarLayer(s, false);
@@ -1384,7 +1422,7 @@ ButtonHit HitTestButton(AppState& s, int x, int y) {
     return kHitNone;
 }
 
-// ---- 音量面板几何 ----
+// ---- 顶栏几何（音量按钮 / 面板挂载点）----
 
 // 顶栏基础高度
 int BarHeight(AppState& s) {
@@ -1410,66 +1448,8 @@ void VolumeButtonRect(AppState& s, RectF& r) {
     r.Height = static_cast<float>(BarAreaHeight(s));
 }
 
-// 面板内布局：静音按钮（左）+ 滑条（主体）
-void VolumePanelInner(AppState& s, RectF& panel, RectF& mute, RectF& track) {
-    const float k = s.scale;
-    const float pad = 6.0f * k;
-    mute.X = panel.X + pad;
-    mute.Y = panel.Y + (panel.Height - kMuteButtonW * k) * 0.5f;
-    mute.Width = kMuteButtonW * k;
-    mute.Height = kMuteButtonW * k;
-
-    const float trackX0 = mute.X + mute.Width + pad;
-    // 右侧预留百分比数字显示空间（约 60px），避免轨道与百分比重合/贴边
-    const float percentReserve = 60.0f * k;
-    const float trackX1 = panel.X + panel.Width - pad - percentReserve;
-    track.X = trackX0;
-    track.Y = panel.Y + panel.Height * 0.5f - 2.0f * k;
-    track.Width = trackX1 - trackX0;
-    track.Height = 4.0f * k;
-}
-
-// ---- Core Audio：按进程设置应用音量（类似 Windows 音量合成器）----
-
-// 判断 sessionPid 是否属于以 rootPid 为根的进程树（rootPid 本身或其后代）
-bool ProcessTreeContains(DWORD rootPid, DWORD sessionPid) {
-    if (rootPid == sessionPid) {
-        return true;
-    }
-
-    std::unordered_map<DWORD, DWORD> parentMap;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            parentMap[pe.th32ProcessID] = pe.th32ParentProcessID;
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-
-    // 沿父链向上走，直到找到 rootPid
-    DWORD cur = sessionPid;
-    for (int i = 0; i < 128; ++i) {
-        if (cur == rootPid) {
-            return true;
-        }
-        auto it = parentMap.find(cur);
-        if (it == parentMap.end()) {
-            return false;
-        }
-        const DWORD parent = it->second;
-        if (parent == cur || parent == 0) {
-            return false;
-        }
-        cur = parent;
-    }
-    return false;
-}
+// 应用音量面板（Core Audio 会话枚举 + 布局 + 绘制 + 交互）定义在下方
+// 「独立音量面板窗口」一节，这里只放顶栏自身的几何。
 
 // ---- Chrome 标签同步：WebSocket 服务端 ----
 //
@@ -2349,39 +2329,287 @@ bool RefreshTabs(AppState& s) {
     return changed;
 }
 
-// 枚举默认渲染端点的音频会话，返回与目标进程匹配的会话。
-// Chrome/Edge 等多进程应用的窗口属于主进程，但音频会话在渲染子进程，
-// 因此匹配目标进程的整个进程树（自身 + 所有后代）。
-ComPtr<ISimpleAudioVolume> FindProcessVolumeSession(DWORD pid) {
+// ---- Core Audio：枚举「当前正在播放声音」的应用（类似 Windows 音量合成器）----
+//
+// 面板里一个应用一行：同一 exe 的全部音频会话并成一组（Chrome/Edge 把每个
+// 标签页的音频放在独立渲染进程里，按进程分别列会冒出好几条同名项），调节时
+// 把组内所有会话一起设成同一个值。只保留至少有一个会话处于
+// AudioSessionStateActive 的应用 —— 这就是"当前正在播放声音"。
+
+std::wstring LowerCopy(const std::wstring& text) {
+    std::wstring out = text;
+    if (!out.empty()) {
+        CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
+    }
+    return out;
+}
+
+// 查询进程映像全路径（失败返回空串：提权进程或已退出的会话）
+std::wstring QueryProcessImagePath(DWORD pid) {
+    if (pid == 0) {
+        return L"";
+    }
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return L"";
+    }
+    wchar_t buf[1024] = {};
+    DWORD size = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    std::wstring path;
+    if (QueryFullProcessImageNameW(proc, 0, buf, &size) && size > 0) {
+        path.assign(buf, size);
+    }
+    CloseHandle(proc);
+    return path;
+}
+
+std::wstring ExeBaseName(const std::wstring& path) {
+    const size_t pos = path.find_last_of(L"\\/");
+    std::wstring name = pos == std::wstring::npos ? path : path.substr(pos + 1);
+    const size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        name.erase(dot);
+    }
+    return name;
+}
+
+// 应用显示名：版本资源的 FileDescription（如 "Google Chrome"），没有则退回
+// exe 基名（"chrome"）。按小写全路径缓存：读版本资源是真实文件 I/O，
+// 面板每 800ms 刷新一次，不能每次读盘。
+std::wstring ExeDisplayName(const std::wstring& fullPathLower) {
+    static std::mutex cacheMu;
+    static std::unordered_map<std::wstring, std::wstring> cache;
+    {
+        std::lock_guard<std::mutex> lock(cacheMu);
+        auto it = cache.find(fullPathLower);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+
+    std::wstring name;
+    const DWORD size = GetFileVersionInfoSizeW(fullPathLower.c_str(), nullptr);
+    if (size > 0) {
+        std::vector<BYTE> buf(size);
+        if (GetFileVersionInfoW(fullPathLower.c_str(), 0, size, buf.data())) {
+            struct LangCp {
+                WORD lang;
+                WORD cp;
+            }* lcp = nullptr;
+            UINT bytes = 0;
+            if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation",
+                               reinterpret_cast<void**>(&lcp), &bytes) &&
+                lcp && bytes >= sizeof(LangCp)) {
+                wchar_t sub[128] = {};
+                swprintf_s(sub, L"\\StringFileInfo\\%04x%04x\\FileDescription",
+                           lcp[0].lang, lcp[0].cp);
+                wchar_t* desc = nullptr;
+                UINT descBytes = 0;
+                if (VerQueryValueW(buf.data(), sub,
+                                   reinterpret_cast<void**>(&desc),
+                                   &descBytes) &&
+                    desc && descBytes > 2 && desc[0]) {
+                    name = desc;
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMu);
+        if (cache.size() < 2048) {
+            cache.emplace(fullPathLower, name);
+        }
+    }
+    return name;
+}
+
+// HICON → 32bpp PARGB 位图（与 launcher/dock 同源：读颜色 + 掩码，
+// 无 alpha 通道时退回 1bpp 掩码，统一预乘写入，保证透明边缘不脏）
+Gdiplus::Bitmap* HiconToArgbBitmap(HICON hIcon) {
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) {
+        return nullptr;
+    }
+    BITMAP bm{};
+    if (!ii.hbmColor || !GetObjectW(ii.hbmColor, sizeof(bm), &bm) ||
+        bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return nullptr;
+    }
+    const int w = bm.bmWidth;
+    const int h = bm.bmHeight;
+    Gdiplus::Bitmap* bmp = nullptr;
+    HDC screenDc = GetDC(nullptr);
+    if (screenDc) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        std::vector<BYTE> color(static_cast<size_t>(w) * h * 4u, 0);
+        const bool gotColor =
+            GetDIBits(screenDc, ii.hbmColor, 0, h, color.data(), &bi,
+                      DIB_RGB_COLORS) != 0;
+
+        BITMAPINFO maskBi = bi;
+        maskBi.bmiHeader.biBitCount = 1;
+        const size_t maskStride = ((static_cast<size_t>(w) + 31u) / 32u) * 4u;
+        std::vector<BYTE> mask(maskStride * h, 0);
+        const bool gotMask =
+            ii.hbmMask &&
+            GetDIBits(screenDc, ii.hbmMask, 0, h, mask.data(), &maskBi,
+                      DIB_RGB_COLORS) != 0;
+
+        bool hasAlpha = false;
+        if (gotColor) {
+            for (size_t i = 3; i < color.size(); i += 4) {
+                if (color[i] != 0) {
+                    hasAlpha = true;
+                    break;
+                }
+            }
+        }
+        // 老程序图标常见坑：32bpp 但 alpha 全 0，掩码也全 0。
+        // 若掩码没有任何有效位，则把整图视为不透明，否则图标会整体消失。
+        bool maskHasBits = false;
+        if (gotMask) {
+            for (const BYTE b : mask) {
+                if (b != 0) {
+                    maskHasBits = true;
+                    break;
+                }
+            }
+        }
+        const bool forceOpaque = gotColor && !hasAlpha && !maskHasBits;
+
+        bmp = new Gdiplus::Bitmap(w, h, PixelFormat32bppPARGB);
+        Gdiplus::Rect rect(0, 0, w, h);
+        BitmapData bd{};
+        if (bmp->LockBits(&rect, ImageLockModeWrite, PixelFormat32bppPARGB,
+                          &bd) == Ok) {
+            auto* dst = static_cast<BYTE*>(bd.Scan0);
+            for (int y = 0; y < h; ++y) {
+                const size_t maskRow = static_cast<size_t>(y) * maskStride;
+                for (int x = 0; x < w; ++x) {
+                    const size_t c = (static_cast<size_t>(y) * w + x) * 4u;
+                    BYTE alpha = 0;
+                    if (hasAlpha) {
+                        alpha = color[c + 3];
+                    } else if (forceOpaque) {
+                        alpha = 255;
+                    } else if (gotMask) {
+                        const BYTE bit =
+                            mask[maskRow + static_cast<size_t>(x) / 8u] &
+                            static_cast<BYTE>(0x80u >> (x & 7));
+                        alpha = bit ? 255 : 0;
+                    } else if (gotColor) {
+                        alpha = (color[c] || color[c + 1] || color[c + 2])
+                                    ? 255
+                                    : 0;
+                    }
+                    const size_t d = static_cast<size_t>(y) * bd.Stride +
+                                     static_cast<size_t>(x) * 4u;
+                    if (alpha == 0) {
+                        dst[d] = dst[d + 1] = dst[d + 2] = 0;
+                    } else {
+                        // DIB 是 BGRA；PARGB 需要预乘 alpha
+                        dst[d] = static_cast<BYTE>(color[c + 0] * alpha / 255);
+                        dst[d + 1] =
+                            static_cast<BYTE>(color[c + 1] * alpha / 255);
+                        dst[d + 2] =
+                            static_cast<BYTE>(color[c + 2] * alpha / 255);
+                    }
+                    dst[d + 3] = alpha;
+                }
+            }
+            bmp->UnlockBits(&bd);
+        }
+        ReleaseDC(nullptr, screenDc);
+    }
+    DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return bmp;
+}
+
+// 按 exe 路径取应用图标（Jumbo 图标列表 → 大图标兜底）。失败返回 nullptr。
+Gdiplus::Bitmap* LoadIconBitmapForPath(const std::wstring& path) {
+    SHFILEINFOW sfi{};
+    if (!SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi),
+                        SHGFI_SYSICONINDEX)) {
+        return nullptr;
+    }
+    IImageList* imageList = nullptr;
+    if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, IID_IImageList,
+                                 reinterpret_cast<void**>(&imageList))) &&
+        imageList) {
+        HICON hIcon = nullptr;
+        if (SUCCEEDED(imageList->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon)) &&
+            hIcon) {
+            imageList->Release();
+            Gdiplus::Bitmap* bmp = HiconToArgbBitmap(hIcon);
+            DestroyIcon(hIcon);
+            if (bmp) {
+                return bmp;
+            }
+        } else {
+            imageList->Release();
+        }
+    }
+    SHFILEINFOW fallback{};
+    if (SHGetFileInfoW(path.c_str(), 0, &fallback, sizeof(fallback),
+                       SHGFI_ICON | SHGFI_LARGEICON) &&
+        fallback.hIcon) {
+        Gdiplus::Bitmap* bmp = HiconToArgbBitmap(fallback.hIcon);
+        DestroyIcon(fallback.hIcon);
+        return bmp;
+    }
+    return nullptr;
+}
+
+Gdiplus::Bitmap* AudioAppIcon(AppState& s, const AudioAppEntry& entry) {
+    if (entry.exePath.empty()) {
+        return nullptr;
+    }
+    auto it = s.audioIcons.find(entry.key);
+    return it == s.audioIcons.end() ? nullptr : it->second;
+}
+
+// 枚举默认播放设备的音频会话，按 exe 归并成"正在出声的应用"。
+// 返回 false 表示无法枚举（无音频设备 / Core Audio 不可用），列表为空。
+bool EnumerateAudioApps(std::vector<AudioAppEntry>& apps) {
+    apps.clear();
+
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                 CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-        return nullptr;
+        return false;
     }
-
     ComPtr<IMMDevice> device;
-    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
-        return nullptr;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                   &device))) {
+        return false;
     }
-
-    ComPtr<IAudioSessionManager2> manager;
     void* managerRaw = nullptr;
     if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
                                 nullptr, &managerRaw))) {
-        return nullptr;
+        return false;
     }
+    ComPtr<IAudioSessionManager2> manager;
     manager.Attach(static_cast<IAudioSessionManager2*>(managerRaw));
 
     ComPtr<IAudioSessionEnumerator> sessionEnum;
     if (FAILED(manager->GetSessionEnumerator(&sessionEnum))) {
-        return nullptr;
+        return false;
     }
-
     int count = 0;
     if (FAILED(sessionEnum->GetCount(&count))) {
-        return nullptr;
+        return false;
     }
 
+    std::unordered_map<std::wstring, size_t> indexByKey;
     for (int i = 0; i < count; ++i) {
         ComPtr<IAudioSessionControl> control;
         if (FAILED(sessionEnum->GetSession(i, &control))) {
@@ -2391,77 +2619,147 @@ ComPtr<ISimpleAudioVolume> FindProcessVolumeSession(DWORD pid) {
         if (FAILED(control->QueryInterface(IID_PPV_ARGS(&ctrl2)))) {
             continue;
         }
-        DWORD sessionPid = 0;
-        if (FAILED(ctrl2->GetProcessId(&sessionPid))) {
+        AudioSessionState state = AudioSessionStateExpired;
+        if (FAILED(control->GetState(&state)) ||
+            state == AudioSessionStateExpired) {
+            continue;  // 已结束的会话：应用已经关掉/没了
+        }
+        DWORD pid = 0;
+        if (FAILED(ctrl2->GetProcessId(&pid))) {
             continue;
         }
-        if (ProcessTreeContains(pid, sessionPid)) {
-            ComPtr<ISimpleAudioVolume> vol;
-            if (SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&vol)))) {
-                return vol;
+        ComPtr<ISimpleAudioVolume> vol;
+        if (FAILED(control->QueryInterface(IID_PPV_ARGS(&vol)))) {
+            continue;
+        }
+
+        const std::wstring exePath = QueryProcessImagePath(pid);
+        std::wstring key;
+        if (pid == 0) {
+            key = L":system";  // 系统提示音没有进程
+        } else if (!exePath.empty()) {
+            key = LowerCopy(exePath);
+        } else {
+            wchar_t pidKey[32] = {};
+            swprintf_s(pidKey, L":pid:%lu", pid);
+            key = pidKey;
+        }
+
+        auto it = indexByKey.find(key);
+        if (it == indexByKey.end()) {
+            AudioAppEntry entry;
+            entry.key = key;
+            entry.exePath = exePath;
+            entry.pid = pid;
+            apps.push_back(std::move(entry));
+            it = indexByKey.emplace(key, apps.size() - 1).first;
+        }
+        AudioSessionRef ref;
+        ref.volume = vol;
+        ref.active = (state == AudioSessionStateActive);
+        apps[it->second].sessions.push_back(std::move(ref));
+    }
+
+    // 只留"当前正在播放声音"的应用，并汇总音量 / 静音状态与显示名
+    std::vector<AudioAppEntry> playing;
+    playing.reserve(apps.size());
+    for (AudioAppEntry& entry : apps) {
+        bool active = false;
+        for (const AudioSessionRef& session : entry.sessions) {
+            if (session.active) {
+                active = true;
+                break;
+            }
+        }
+        if (!active) {
+            continue;
+        }
+
+        float sum = 0.0f;
+        int counted = 0;
+        bool allMuted = true;
+        for (const AudioSessionRef& session : entry.sessions) {
+            float v = 1.0f;
+            if (session.volume &&
+                SUCCEEDED(session.volume->GetMasterVolume(&v))) {
+                sum += v;
+                ++counted;
+            }
+            BOOL muted = FALSE;
+            if (!session.volume || FAILED(session.volume->GetMute(&muted)) ||
+                !muted) {
+                allMuted = false;
+            }
+        }
+        entry.volume =
+            counted > 0 ? std::clamp(sum / counted, 0.0f, 1.0f) : 1.0f;
+        entry.muted = allMuted;
+
+        if (entry.key == L":system") {
+            entry.name = L"系统声音";
+        } else if (!entry.exePath.empty()) {
+            const std::wstring desc = ExeDisplayName(LowerCopy(entry.exePath));
+            entry.name = !desc.empty() ? desc : ExeBaseName(entry.exePath);
+        } else {
+            wchar_t pidName[64] = {};
+            swprintf_s(pidName, L"应用 (PID %lu)", entry.pid);
+            entry.name = pidName;
+        }
+        playing.push_back(std::move(entry));
+    }
+
+    std::sort(playing.begin(), playing.end(),
+              [](const AudioAppEntry& a, const AudioAppEntry& b) {
+                  return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+    apps = std::move(playing);
+    return true;
+}
+
+// 重新枚举应用列表：返回 true = 内容有变化（行数/应用/音量/静音），需要重绘。
+bool RefreshAudioApps(AppState& s) {
+    std::vector<AudioAppEntry> next;
+    if (!EnumerateAudioApps(next)) {
+        next.clear();
+    }
+
+    bool changed = next.size() != s.audioApps.size();
+    if (!changed) {
+        for (size_t i = 0; i < next.size(); ++i) {
+            const AudioAppEntry& a = next[i];
+            const AudioAppEntry& b = s.audioApps[i];
+            const bool volDiff = a.volume > b.volume + 0.004f ||
+                                  b.volume > a.volume + 0.004f;
+            if (a.key != b.key || a.muted != b.muted || volDiff) {
+                changed = true;
+                break;
             }
         }
     }
-    return nullptr;
-}
+    s.audioApps = std::move(next);
 
-// 刷新音量会话：目标窗口变化时重新解析其进程的音频会话。
-// 解析不到会话（应用当前没有声音）时，仅当音量面板展开才启动短间隔补解析轮询，
-// 应用之后才开始出声（如浏览器开始播放视频）会自动被捕获；
-// 面板关闭即停（零轮询），下次展开面板会立即再补解析一次。
-void ResolveVolumeSession(AppState& s) {
-    KillTimer(s.hwnd, kVolumeRetryTimerId);
-    s.volumeSession.Reset();
-    s.volumeSessionPid = 0;
-    s.volumeReady = false;
-
-    if (!s.hasTarget || !s.targetHwnd) {
-        return;
-    }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(s.targetHwnd, &pid);
-    if (pid == 0) {
-        return;
-    }
-
-    ComPtr<ISimpleAudioVolume> vol = FindProcessVolumeSession(pid);
-    if (!vol) {
-        // 应用尚无音频会话：面板展开期间短间隔重试，等它出声
-        if (s.volumeOpen) {
-            SetTimer(s.hwnd, kVolumeRetryTimerId, kVolumeRetryMs, nullptr);
+    // 新增应用：提取一次图标（key 即小写 exe 路径；系统声音没有图标）
+    for (const AudioAppEntry& entry : s.audioApps) {
+        if (entry.exePath.empty()) {
+            continue;
         }
-        return;
+        if (s.audioIcons.find(entry.key) != s.audioIcons.end()) {
+            continue;
+        }
+        s.audioIcons.emplace(entry.key, LoadIconBitmapForPath(entry.exePath));
     }
 
-    s.volumeSession = vol;
-    s.volumeSessionPid = pid;
-    s.volumePid = pid;
-
-    float v = 0.0f;
-    BOOL muted = FALSE;
-    vol->GetMasterVolume(&v);
-    vol->GetMute(&muted);
-
-    s.volumeValue = v;
-    s.volumeMuted = muted != FALSE;
-    s.volumeReady = true;
-}
-
-void ApplyVolume(AppState& s, float value) {
-    if (!s.volumeSession) {
-        return;
+    const int total = static_cast<int>(s.audioApps.size());
+    s.volumeScroll = std::clamp(s.volumeScroll, 0, (std::max)(0, total - 1));
+    if (s.volumeHoverRow >= total) {
+        s.volumeHoverRow = -1;
+        s.volumeHoverPart = kAudioPartNone;
     }
-    value = std::clamp(value, 0.0f, 1.0f);
-    s.volumeValue = value;
-    s.volumeSession->SetMasterVolume(value, nullptr);
-}
-
-void ToggleMute(AppState& s) {
-    if (!s.volumeSession) {
-        return;
+    if (s.volumeDragRow >= total) {
+        s.volumeDragging = false;
+        s.volumeDragRow = -1;
     }
-    s.volumeMuted = !s.volumeMuted;
-    s.volumeSession->SetMute(BOOL(s.volumeMuted), nullptr);
+    return changed;
 }
 
 // ---- 全局鼠标/键盘钩子 ----
@@ -2776,9 +3074,15 @@ void DestroyPanelBacking(AppState& s) {
     }
     s.panelHbmOld = nullptr;
     s.panelPvBits = nullptr;
+    s.panelPxW = 0;
+    s.panelPxH = 0;
 }
 
 bool CreatePanelBacking(AppState& s, int w, int h) {
+    if (s.panelHdcMem && s.panelPvBits && s.panelBitmap &&
+        s.panelPxW == w && s.panelPxH == h) {
+        return true;  // 尺寸未变：复用现有后备位图（滚动/悬停重绘不掉帧）
+    }
     DestroyPanelBacking(s);
 
     HDC screenDc = GetDC(s.volumePanelHwnd ? s.volumePanelHwnd : s.hwnd);
@@ -2814,79 +3118,306 @@ bool CreatePanelBacking(AppState& s, int w, int h) {
         DestroyPanelBacking(s);
         return false;
     }
+    s.panelPxW = w;
+    s.panelPxH = h;
     return true;
 }
 
-// 绘制音量面板内容（面板窗口客户区，panel 从 (0,0) 开始）
-void DrawVolumePanelContent(Graphics& g, AppState& s) {
+// ---- 应用音量面板：布局 / 绘制 ----
+
+int AudioPanelWidthPx(AppState& s) {
+    return MulDiv(kVolumePanelW, s.dpi, 96);
+}
+
+// 一屏最多几行：kVolumeMaxRows 与"顶栏以下可用高度"共同限制
+int AudioRowsCap(AppState& s) {
+    RECT barRc{};
+    GetWindowRect(s.hwnd, &barRc);
+    const int rowH = (std::max)(1, MulDiv(kVolumeRowH, s.dpi, 96));
+    const int headerH = MulDiv(kVolumeHeaderH, s.dpi, 96);
+    const int pad = MulDiv(kVolumePanelPad, s.dpi, 96);
+    const int avail = GetSystemMetrics(SM_CYSCREEN) -
+                      (barRc.top + BarAreaHeight(s)) - MulDiv(16, s.dpi, 96);
+    const int rows = (avail - headerH - pad) / rowH;
+    return std::clamp(rows, 1, kVolumeMaxRows);
+}
+
+AudioPanelLayout ComputeAudioLayout(AppState& s) {
+    AudioPanelLayout lay;
+    const int pad = MulDiv(kVolumePanelPad, s.dpi, 96);
+    lay.width = AudioPanelWidthPx(s);
+    lay.headerHeight = MulDiv(kVolumeHeaderH, s.dpi, 96);
+    lay.rowHeight = (std::max)(1, MulDiv(kVolumeRowH, s.dpi, 96));
+
+    const int total = static_cast<int>(s.audioApps.size());
+    lay.visibleRows = (std::min)(total, AudioRowsCap(s));
+    lay.firstRow = lay.visibleRows > 0
+                       ? std::clamp(s.volumeScroll, 0,
+                                    (std::max)(0, total - lay.visibleRows))
+                       : 0;
+    const int bodyH = total > 0 ? lay.rowHeight * lay.visibleRows
+                                : MulDiv(kVolumeEmptyH, s.dpi, 96);
+    lay.height = lay.headerHeight + bodyH + pad;
+    lay.panel = RectF(0.0f, 0.0f, static_cast<float>(lay.width),
+                      static_cast<float>(lay.height));
+    lay.header = RectF(0.0f, 0.0f, static_cast<float>(lay.width),
+                       static_cast<float>(lay.headerHeight));
+    lay.body = RectF(0.0f, static_cast<float>(lay.headerHeight),
+                     static_cast<float>(lay.width), static_cast<float>(bodyH));
+    return lay;
+}
+
+RectF AudioRowRect(const AudioPanelLayout& lay, int visibleIndex) {
+    return RectF(0.0f,
+                 lay.body.Y + static_cast<float>(lay.rowHeight * visibleIndex),
+                 static_cast<float>(lay.width),
+                 static_cast<float>(lay.rowHeight));
+}
+
+// 一行内部：图标（点击 = 该应用静音）、名称、滑条、百分比
+void AudioRowParts(AppState& s, const RectF& row, RectF& icon, RectF& name,
+                   RectF& slider, RectF& pct) {
     const float k = s.scale;
-    const int pw = MulDiv(kVolumePanelW, s.dpi, 96);
-    const int ph = MulDiv(kVolumePanelH, s.dpi, 96);
-    RectF panel(0, 0, static_cast<float>(pw), static_cast<float>(ph));
-    RectF mute, track;
-    VolumePanelInner(s, panel, mute, track);
+    const float pad = static_cast<float>(MulDiv(kVolumePanelPad, s.dpi, 96));
+    const float iconSize = kVolumeIconSize * k;
+    const float pctW = 44.0f * k;
+    icon = RectF(row.X + pad, row.Y + (row.Height - iconSize) * 0.5f, iconSize,
+                 iconSize);
+    pct = RectF(row.X + row.Width - pad - pctW, row.Y, pctW, row.Height);
+    const float sliderW = 110.0f * k;
+    slider = RectF(pct.X - 10.0f * k - sliderW,
+                   row.Y + row.Height * 0.5f - 2.0f * k, sliderW, 4.0f * k);
+    const float nameX = icon.X + icon.Width + 10.0f * k;
+    name = RectF(nameX, row.Y, (std::max)(1.0f, slider.X - 10.0f * k - nameX),
+                 row.Height);
+}
+
+// 兜底图标配色：按分组键哈希取一个稳定的颜色（同一个应用永远同色）
+Color AudioTileColor(const std::wstring& key) {
+    static const Color kPalette[] = {
+        Color(255, 84, 122, 214),  Color(255, 64, 156, 138),
+        Color(255, 206, 128, 70),  Color(255, 146, 92, 196),
+        Color(255, 206, 92, 120),  Color(255, 78, 160, 206),
+        Color(255, 176, 150, 66),  Color(255, 110, 132, 176),
+    };
+    unsigned int hash = 2166136261u;  // FNV-1a
+    for (const wchar_t c : key) {
+        hash ^= static_cast<unsigned int>(c);
+        hash *= 16777619u;
+    }
+    return kPalette[hash % (sizeof(kPalette) / sizeof(kPalette[0]))];
+}
+
+void DrawAudioAppIcon(Graphics& g, AppState& s, const AudioAppEntry& entry,
+                      const RectF& r) {
+    const float k = s.scale;
+    Gdiplus::Bitmap* icon = AudioAppIcon(s, entry);
+    if (icon) {
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.DrawImage(icon, r);
+        return;
+    }
+    // 系统声音 / 提取不到图标：圆角色块 + 首字符（系统声音画喇叭）
+    GraphicsPath tile;
+    AddRoundedRectPath(tile, r, 6.0f * k);
+    SolidBrush fill(AudioTileColor(entry.key));
+    g.FillPath(&fill, &tile);
+    if (entry.key == L":system") {
+        DrawVolumeGlyph(g, r, k, Color(240, 255, 255, 255), false);
+        return;
+    }
+    wchar_t ch[2] = {L'?', 0};
+    if (!entry.name.empty()) {
+        ch[0] = entry.name[0];
+    }
+    FontFamily family(L"Segoe UI");
+    Gdiplus::Font font(&family, 11.0f * k, FontStyleBold, UnitPixel);
+    StringFormat center;
+    center.SetAlignment(StringAlignmentCenter);
+    center.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush text(Color(240, 255, 255, 255));
+    g.DrawString(ch, 1, &font, r, &center, &text);
+}
+
+// 绘制面板内容（面板窗口客户区，(0,0) 为面板左上角）
+void DrawAudioPanelContent(Graphics& g, AppState& s) {
+    const float k = s.scale;
+    const AudioPanelLayout lay = ComputeAudioLayout(s);
+    const float pad = static_cast<float>(MulDiv(kVolumePanelPad, s.dpi, 96));
 
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
     g.Clear(Color(0, 0, 0, 0));
 
     // 面板背景：圆角矩形 + 细边框
     GraphicsPath panelPath;
-    AddRoundedRectPath(panelPath, panel, 10.0f * k);
-    SolidBrush panelBg(Color(210, 44, 48, 56));
+    AddRoundedRectPath(panelPath, lay.panel, 12.0f * k);
+    SolidBrush panelBg(Color(238, 40, 44, 52));
     g.FillPath(&panelBg, &panelPath);
-    Pen panelBorder(Color(100, 255, 255, 255), 1.0f);
+    Pen panelBorder(Color(110, 255, 255, 255), 1.0f);
     g.DrawPath(&panelBorder, &panelPath);
 
-    // 静音按钮
-    DrawButtonHover(g, mute, kHitMute, s.hoverButton);
-    DrawVolumeGlyph(g, mute, k,
-                    s.volumeMuted ? Color(255, 96, 92, 84)
-                                  : Color(220, 255, 255, 255),
-                    s.volumeMuted);
+    FontFamily family(L"Segoe UI");
+    FontFamily familySemi(L"Segoe UI Semibold");
+    const FontFamily* titleFam =
+        familySemi.GetLastStatus() == Ok ? &familySemi : &family;
+    Gdiplus::Font titleFont(titleFam, 12.0f * k, FontStyleRegular, UnitPixel);
+    Gdiplus::Font nameFont(&family, 12.0f * k, FontStyleRegular, UnitPixel);
+    Gdiplus::Font smallFont(&family, 10.5f * k, FontStyleRegular, UnitPixel);
 
-    // 滑条轨道（两端圆角的小胶囊）
-    const float trackRadius = track.Height * 0.5f;
-    if (!s.volumeReady) {
-        GraphicsPath disPath;
-        AddRoundedRectPath(disPath, track, trackRadius);
-        SolidBrush dis(Color(50, 200, 200, 200));
-        g.FillPath(&dis, &disPath);
-    } else {
-        GraphicsPath basePath;
-        AddRoundedRectPath(basePath, track, trackRadius);
-        SolidBrush base(Color(90, 90, 90, 100));
-        g.FillPath(&base, &basePath);
+    StringFormat nearSf;
+    nearSf.SetAlignment(StringAlignmentNear);
+    nearSf.SetLineAlignment(StringAlignmentCenter);
+    nearSf.SetFormatFlags(StringFormatFlagsNoWrap);
 
-        RectF filled(track.X, track.Y, track.Width * s.volumeValue, track.Height);
-        if (filled.Width > trackRadius * 2.0f) {
-            GraphicsPath fillPath;
-            AddRoundedRectPath(fillPath, filled, trackRadius);
-            SolidBrush fillBrush(Color(150, 90, 200, 250));
-            g.FillPath(&fillBrush, &fillPath);
-        } else {
-            SolidBrush fillBrush(Color(150, 90, 200, 250));
-            g.FillRectangle(&fillBrush, filled);
-        }
+    StringFormat farSf;
+    farSf.SetAlignment(StringAlignmentFar);
+    farSf.SetLineAlignment(StringAlignmentCenter);
+    farSf.SetFormatFlags(StringFormatFlagsNoWrap);
 
-        const float thumbR = 6.0f * k;
-        const float thumbX = track.X + track.Width * s.volumeValue;
-        const float thumbY = track.Y + track.Height * 0.5f;
-        SolidBrush thumbCol(Color(255, 255, 255, 255));
-        g.FillEllipse(&thumbCol, thumbX - thumbR, thumbY - thumbR,
-                      thumbR * 2.0f, thumbR * 2.0f);
+    StringFormat nameSf;  // 应用名：单行、超出宽度省略号截断
+    nameSf.SetAlignment(StringAlignmentNear);
+    nameSf.SetLineAlignment(StringAlignmentCenter);
+    nameSf.SetFormatFlags(StringFormatFlagsNoWrap);
+    nameSf.SetTrimming(StringTrimmingEllipsisCharacter);
+
+    SolidBrush titleBrush(Color(242, 255, 255, 255));
+    SolidBrush nameBrush(Color(238, 255, 255, 255));
+    SolidBrush dimBrush(Color(150, 255, 255, 255));
+
+    // 标题栏："应用音量" + 正在播放的应用数
+    RectF titleR(pad, 0.0f, lay.width - pad * 2.0f,
+                 static_cast<float>(lay.headerHeight));
+    g.DrawString(L"应用音量", -1, &titleFont, titleR, &nearSf, &titleBrush);
+
+    const int total = static_cast<int>(s.audioApps.size());
+    wchar_t countText[64] = {};
+    if (total > 0) {
+        swprintf_s(countText, L"%d 个应用在播放", total);
+    }
+    if (countText[0]) {
+        g.DrawString(countText, -1, &smallFont, titleR, &farSf, &dimBrush);
+    }
+    Pen divider(Color(60, 255, 255, 255), 1.0f);
+    const float dividerY = static_cast<float>(lay.headerHeight) - 0.5f;
+    g.DrawLine(&divider, pad, dividerY, lay.width - pad, dividerY);
+
+    // 空列表：占位文案（没有应用在播放声音）
+    if (total == 0) {
+        StringFormat centerSf;
+        centerSf.SetAlignment(StringAlignmentCenter);
+        centerSf.SetLineAlignment(StringAlignmentCenter);
+        g.DrawString(L"当前没有应用在播放声音", -1, &nameFont, lay.body,
+                     &centerSf, &dimBrush);
+        return;
     }
 
-    RectF pctR(panel.X + panel.Width - 56.0f * k, panel.Y, 50.0f * k, panel.Height);
-    DrawVolumePercent(g, s, pctR, s.volumeValue, s.volumeReady);
+    for (int i = 0; i < lay.visibleRows; ++i) {
+        const int index = lay.firstRow + i;
+        if (index < 0 || index >= total) {
+            break;
+        }
+        const AudioAppEntry& entry = s.audioApps[index];
+        const RectF row = AudioRowRect(lay, i);
+        RectF iconR, nameR, sliderR, pctR;
+        AudioRowParts(s, row, iconR, nameR, sliderR, pctR);
+
+        // 行悬停：圆角浅色底
+        if (s.volumeHoverRow == index) {
+            RectF hl(row.X + 6.0f * k, row.Y + 2.0f * k,
+                     row.Width - 12.0f * k, row.Height - 4.0f * k);
+            GraphicsPath hlPath;
+            AddRoundedRectPath(hlPath, hl, 8.0f * k);
+            SolidBrush hlBrush(Color(26, 255, 255, 255));
+            g.FillPath(&hlBrush, &hlPath);
+        }
+
+        DrawAudioAppIcon(g, s, entry, iconR);
+
+        // 应用名：超出宽度用省略号截断
+        const GraphicsState clipState = g.Save();
+        g.SetClip(nameR);
+        g.DrawString(entry.name.c_str(), -1, &nameFont, nameR, &nameSf,
+                     &nameBrush);
+        g.Restore(clipState);
+
+        // 滑条：轨道 + 已填充部分 + 圆形滑块
+        const float trackRadius = sliderR.Height * 0.5f;
+        GraphicsPath trackPath;
+        AddRoundedRectPath(trackPath, sliderR, trackRadius);
+        SolidBrush trackBg(Color(80, 220, 224, 236));
+        g.FillPath(&trackBg, &trackPath);
+
+        const float fillW = sliderR.Width * entry.volume;
+        if (fillW > 0.5f) {
+            RectF fillR(sliderR.X, sliderR.Y, fillW, sliderR.Height);
+            GraphicsPath fillPath;
+            AddRoundedRectPath(fillPath, fillR,
+                               (std::min)(trackRadius, fillR.Width * 0.5f));
+            SolidBrush fillBrush(entry.muted ? Color(170, 150, 152, 164)
+                                             : Color(255, 96, 186, 255));
+            g.FillPath(&fillBrush, &fillPath);
+        }
+        const float thumbR = 6.0f * k;
+        const float thumbX = sliderR.X + sliderR.Width * entry.volume;
+        const float thumbY = sliderR.Y + sliderR.Height * 0.5f;
+        SolidBrush thumbBrush(Color(255, 255, 255, 255));
+        g.FillEllipse(&thumbBrush, thumbX - thumbR, thumbY - thumbR,
+                      thumbR * 2.0f, thumbR * 2.0f);
+
+        // 右侧：百分比（静音时显示"静音"）
+        wchar_t valueText[16] = {};
+        if (entry.muted) {
+            wcscpy_s(valueText, L"静音");
+        } else {
+            swprintf_s(valueText, L"%d%%",
+                       static_cast<int>(entry.volume * 100.0f + 0.5f));
+        }
+        SolidBrush valueBrush(entry.muted ? Color(215, 255, 168, 120)
+                                          : Color(200, 255, 255, 255));
+        g.DrawString(valueText, -1, &smallFont, pctR, &farSf, &valueBrush);
+    }
+
+    // 超过一屏：细滚动条（滚轮滚动，见 WM_MOUSEWHEEL）
+    if (total > lay.visibleRows) {
+        const float barW = 3.0f * k;
+        const float barX = lay.width - pad * 0.5f - barW;
+        RectF trackR(barX, lay.body.Y + 4.0f * k, barW,
+                     (std::max)(8.0f * k, lay.body.Height - 8.0f * k));
+        GraphicsPath trackPath;
+        AddRoundedRectPath(trackPath, trackR, barW * 0.5f);
+        SolidBrush trackBrush(Color(30, 255, 255, 255));
+        g.FillPath(&trackBrush, &trackPath);
+
+        const int maxScroll = total - lay.visibleRows;
+        const float frac =
+            maxScroll > 0
+                ? static_cast<float>(lay.firstRow) / static_cast<float>(maxScroll)
+                : 0.0f;
+        const float thumbH = (std::max)(
+            12.0f * k,
+            trackR.Height * static_cast<float>(lay.visibleRows) /
+                static_cast<float>(total));
+        RectF thumbR(trackR.X, trackR.Y + (trackR.Height - thumbH) * frac,
+                     trackR.Width, thumbH);
+        GraphicsPath thumbPath;
+        AddRoundedRectPath(thumbPath, thumbR, barW * 0.5f);
+        SolidBrush thumbBrush(Color(90, 255, 255, 255));
+        g.FillPath(&thumbBrush, &thumbPath);
+    }
 }
 
 void PresentVolumePanel(AppState& s) {
-    if (!s.panelBitmap || !s.panelHdcMem || !s.panelPvBits || !s.volumePanelHwnd) {
+    if (!s.panelBitmap || !s.panelHdcMem || !s.panelPvBits ||
+        !s.volumePanelHwnd) {
         return;
     }
-    const int w = MulDiv(kVolumePanelW, s.dpi, 96);
-    const int h = MulDiv(kVolumePanelH, s.dpi, 96);
+    const int w = s.panelPxW;
+    const int h = s.panelPxH;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
 
     Gdiplus::Rect lockRect(0, 0, w, h);
     BitmapData bd{};
@@ -2923,21 +3454,95 @@ void PresentVolumePanel(AppState& s) {
     }
 }
 
-// 面板窗口命中：客户区坐标 -> 静音/滑条
-ButtonHit VolumePanelHitTest(AppState& s, int x, int y) {
-    const int pw = MulDiv(kVolumePanelW, s.dpi, 96);
-    const int ph = MulDiv(kVolumePanelH, s.dpi, 96);
-    if (x < 0 || y < 0 || x >= pw || y >= ph) {
-        return kHitNone;
+// 重新绘制并呈现面板（滚动 / 悬停 / 拖动时的局部刷新都走这里）
+void RedrawAudioPanel(AppState& s) {
+    if (!s.volumePanelHwnd || !s.panelBitmap) {
+        return;
     }
-    RectF panel(0, 0, static_cast<float>(pw), static_cast<float>(ph));
-    RectF mute, track;
-    VolumePanelInner(s, panel, mute, track);
-    if (x >= static_cast<int>(mute.X) && x < static_cast<int>(mute.X + mute.Width) &&
-        y >= static_cast<int>(mute.Y) && y < static_cast<int>(mute.Y + mute.Height)) {
-        return kHitMute;
+    Graphics g(s.panelBitmap);
+    DrawAudioPanelContent(g, s);
+    PresentVolumePanel(s);
+}
+
+// 面板窗口命中：客户区坐标 -> 行号 + 部位（图标 / 滑条）
+AudioPanelHit AudioPanelHitTest(AppState& s, int x, int y) {
+    AudioPanelHit hit;
+    const AudioPanelLayout lay = ComputeAudioLayout(s);
+    if (x < 0 || y < 0 || x >= lay.width || y >= lay.height) {
+        return hit;
     }
-    return kHitSlider;
+    if (y < lay.headerHeight) {
+        return hit;  // 标题栏
+    }
+    const int visible = (y - lay.headerHeight) / lay.rowHeight;
+    if (visible < 0 || visible >= lay.visibleRows) {
+        return hit;
+    }
+    const int index = lay.firstRow + visible;
+    if (index < 0 || index >= static_cast<int>(s.audioApps.size())) {
+        return hit;
+    }
+    const RectF row = AudioRowRect(lay, visible);
+    RectF iconR, nameR, sliderR, pctR;
+    AudioRowParts(s, row, iconR, nameR, sliderR, pctR);
+    hit.row = index;
+
+    const float k = s.scale;
+    if (x >= iconR.X - 4.0f * k && x <= iconR.X + iconR.Width + 4.0f * k) {
+        hit.part = kAudioPartMute;  // 图标 = 该应用静音开关（同 Windows 合成器）
+    } else if (x >= sliderR.X - 6.0f * k &&
+               x <= sliderR.X + sliderR.Width + 6.0f * k) {
+        hit.part = kAudioPartSlider;
+    }
+    return hit;
+}
+
+// 滑条上的 x 坐标 → 0..1
+float AudioSliderRatio(const RectF& slider, int x) {
+    const float span = slider.Width > 1.0f ? slider.Width : 1.0f;
+    return std::clamp((static_cast<float>(x) - slider.X) / span, 0.0f, 1.0f);
+}
+
+// 把某应用（组内全部会话）的音量设成 0..1
+void ApplyAudioRowVolume(AppState& s, int row, float value) {
+    if (row < 0 || row >= static_cast<int>(s.audioApps.size())) {
+        return;
+    }
+    AudioAppEntry& entry = s.audioApps[row];
+    entry.volume = std::clamp(value, 0.0f, 1.0f);
+    for (const AudioSessionRef& session : entry.sessions) {
+        if (session.volume) {
+            session.volume->SetMasterVolume(entry.volume, nullptr);
+        }
+    }
+}
+
+// 切换某应用静音（组内全部会话一起，与 Windows 音量合成器一致）
+void ToggleAudioRowMute(AppState& s, int row) {
+    if (row < 0 || row >= static_cast<int>(s.audioApps.size())) {
+        return;
+    }
+    AudioAppEntry& entry = s.audioApps[row];
+    const bool muted = !entry.muted;
+    for (const AudioSessionRef& session : entry.sessions) {
+        if (session.volume) {
+            session.volume->SetMute(muted ? TRUE : FALSE, nullptr);
+        }
+    }
+    entry.muted = muted;
+}
+
+// 面板里是否所有应用都被静音（顶栏喇叭字形据此显示静音态）
+bool AnyAudioAppMuted(AppState& s) {
+    if (s.audioApps.empty()) {
+        return false;
+    }
+    for (const AudioAppEntry& entry : s.audioApps) {
+        if (!entry.muted) {
+            return false;
+        }
+    }
+    return true;
 }
 
 LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2989,26 +3594,50 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             TrackMouseEvent(&tme);
             s->trackingMouse = true;
         }
-        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (s->volumeDragging) {
-            RectF panel(0, 0,
-                        static_cast<float>(MulDiv(kVolumePanelW, s->dpi, 96)),
-                        static_cast<float>(MulDiv(kVolumePanelH, s->dpi, 96)));
-            RectF mute, track;
-            VolumePanelInner(*s, panel, mute, track);
-            const float span = track.Width > 1.0f ? track.Width : 1.0f;
-            const float ratio = (static_cast<float>(pt.x) - track.X) / span;
-            ApplyVolume(*s, std::clamp(ratio, 0.0f, 1.0f));
-            Graphics g(s->panelBitmap);
-            DrawVolumePanelContent(g, *s);
-            PresentVolumePanel(*s);
+        const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+        // 拖动某行滑条：按光标 x 连续设置该应用音量（捕获期间光标可离开面板）
+        if (s->volumeDragging && s->volumeDragRow >= 0) {
+            const AudioPanelLayout lay = ComputeAudioLayout(*s);
+            const int visibleIdx = s->volumeDragRow - lay.firstRow;
+            if (visibleIdx >= 0 && visibleIdx < lay.visibleRows) {
+                const RectF row = AudioRowRect(lay, visibleIdx);
+                RectF iconR, nameR, sliderR, pctR;
+                AudioRowParts(*s, row, iconR, nameR, sliderR, pctR);
+                ApplyAudioRowVolume(*s, s->volumeDragRow,
+                                    AudioSliderRatio(sliderR, pt.x));
+                RedrawAudioPanel(*s);
+            }
+            return 0;
         }
-        const ButtonHit hit = VolumePanelHitTest(*s, pt.x, pt.y);
-        if (hit != s->hoverButton) {
-            s->hoverButton = hit;
-            Graphics g(s->panelBitmap);
-            DrawVolumePanelContent(g, *s);
-            PresentVolumePanel(*s);
+
+        // 悬停：只有行/部位变化时才重绘（分层窗口整帧重绘代价不低）
+        const AudioPanelHit hit = AudioPanelHitTest(*s, pt.x, pt.y);
+        if (hit.row != s->volumeHoverRow || hit.part != s->volumeHoverPart) {
+            s->volumeHoverRow = hit.row;
+            s->volumeHoverPart = hit.part;
+            RedrawAudioPanel(*s);
+        }
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        // 应用多于"一屏能显示的行数"时：滚轮滚动列表
+        if (!s) {
+            return 0;
+        }
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (delta == 0) {
+            return 0;
+        }
+        const int total = static_cast<int>(s->audioApps.size());
+        const int visible = ComputeAudioLayout(*s).visibleRows;
+        const int maxScroll = (std::max)(0, total - visible);
+        const int next =
+            std::clamp(s->volumeScroll - (delta > 0 ? 1 : -1), 0, maxScroll);
+        if (next != s->volumeScroll) {
+            s->volumeScroll = next;
+            RedrawAudioPanel(*s);
         }
         return 0;
     }
@@ -3016,11 +3645,11 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_MOUSELEAVE:
         if (s) {
             s->trackingMouse = false;
-            if (!s->volumeDragging && s->hoverButton != kHitNone) {
-                s->hoverButton = kHitNone;
-                Graphics g(s->panelBitmap);
-                DrawVolumePanelContent(g, *s);
-                PresentVolumePanel(*s);
+            if (!s->volumeDragging && (s->volumeHoverRow >= 0 ||
+                                       s->volumeHoverPart != kAudioPartNone)) {
+                s->volumeHoverRow = -1;
+                s->volumeHoverPart = kAudioPartNone;
+                RedrawAudioPanel(*s);
             }
         }
         return 0;
@@ -3029,27 +3658,26 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (!s) {
             return 0;
         }
-        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        const ButtonHit hit = VolumePanelHitTest(*s, pt.x, pt.y);
-        if (hit == kHitMute) {
-            ToggleMute(*s);
-            Graphics g(s->panelBitmap);
-            DrawVolumePanelContent(g, *s);
-            PresentVolumePanel(*s);
-        } else if (hit == kHitSlider && s->volumeReady && s->volumeSession) {
-            s->volumeDragging = true;
-            SetCapture(hwnd);
-            RectF panel(0, 0,
-                        static_cast<float>(MulDiv(kVolumePanelW, s->dpi, 96)),
-                        static_cast<float>(MulDiv(kVolumePanelH, s->dpi, 96)));
-            RectF mute, track;
-            VolumePanelInner(*s, panel, mute, track);
-            const float span = track.Width > 1.0f ? track.Width : 1.0f;
-            const float ratio = (static_cast<float>(pt.x) - track.X) / span;
-            ApplyVolume(*s, std::clamp(ratio, 0.0f, 1.0f));
-            Graphics g(s->panelBitmap);
-            DrawVolumePanelContent(g, *s);
-            PresentVolumePanel(*s);
+        const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const AudioPanelHit hit = AudioPanelHitTest(*s, pt.x, pt.y);
+        if (hit.part == kAudioPartMute) {
+            // 点行首应用图标 = 该应用静音开关（同 Windows 音量合成器）
+            ToggleAudioRowMute(*s, hit.row);
+            RedrawAudioPanel(*s);
+        } else if (hit.part == kAudioPartSlider) {
+            const AudioPanelLayout lay = ComputeAudioLayout(*s);
+            const int visibleIdx = hit.row - lay.firstRow;
+            if (visibleIdx >= 0 && visibleIdx < lay.visibleRows) {
+                const RectF row = AudioRowRect(lay, visibleIdx);
+                RectF iconR, nameR, sliderR, pctR;
+                AudioRowParts(*s, row, iconR, nameR, sliderR, pctR);
+                s->volumeDragging = true;
+                s->volumeDragRow = hit.row;
+                SetCapture(hwnd);
+                ApplyAudioRowVolume(*s, hit.row,
+                                    AudioSliderRatio(sliderR, pt.x));
+                RedrawAudioPanel(*s);
+            }
         }
         return 0;
     }
@@ -3057,6 +3685,7 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_LBUTTONUP:
         if (s && s->volumeDragging) {
             s->volumeDragging = false;
+            s->volumeDragRow = -1;
             ReleaseCapture();
         }
         return 0;
@@ -3066,6 +3695,7 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // 避免残留拖拽状态；捕获此刻已不属于本窗口，无需再 ReleaseCapture。
         if (s) {
             s->volumeDragging = false;
+            s->volumeDragRow = -1;
         }
         return 0;
 
@@ -3100,8 +3730,7 @@ void ShowVolumePanel(AppState& s) {
     if (!RegisterVolumePanelClass()) {
         return;
     }
-    const int pw = MulDiv(kVolumePanelW, s.dpi, 96);
-    const int ph = MulDiv(kVolumePanelH, s.dpi, 96);
+    const AudioPanelLayout lay = ComputeAudioLayout(s);
 
     RECT barRc{};
     GetWindowRect(s.hwnd, &barRc);
@@ -3113,7 +3742,7 @@ void ShowVolumePanel(AppState& s) {
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             L"DesktopTopBarVolumePanelWindow", L"",
             WS_POPUP,
-            x, y, pw, ph,
+            x, y, lay.width, lay.height,
             nullptr, nullptr, GetModuleHandleW(nullptr), &s);
 
         if (!s.volumePanelHwnd) {
@@ -3122,16 +3751,14 @@ void ShowVolumePanel(AppState& s) {
         // 音量面板是独立置顶窗口：不挂到桌面层，始终显示在普通窗口之上
     }
 
-    if (!CreatePanelBacking(s, pw, ph)) {
+    if (!CreatePanelBacking(s, lay.width, lay.height)) {
         return;
     }
-    Graphics g(s.panelBitmap);
-    DrawVolumePanelContent(g, s);
-    PresentVolumePanel(s);
+    RedrawAudioPanel(s);
 
     // 显示并保持置顶（音量面板与顶栏不同，允许覆盖普通窗口）
     ShowWindow(s.volumePanelHwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(s.volumePanelHwnd, HWND_TOPMOST, x, y, pw, ph,
+    SetWindowPos(s.volumePanelHwnd, HWND_TOPMOST, x, y, lay.width, lay.height,
                  SWP_NOACTIVATE);
 }
 
@@ -3141,27 +3768,37 @@ void HideVolumePanel(AppState& s) {
         // 把后续全部鼠标输入都吞进不可见面板（全局点不动、键盘正常）。
         if (s.volumeDragging) {
             s.volumeDragging = false;
+            s.volumeDragRow = -1;
             ReleaseCapture();
         }
         ShowWindow(s.volumePanelHwnd, SW_HIDE);
     }
 }
 
-// 展开 / 收起音量面板；顶栏自身高度保持不变，面板为独立小窗口
+// 展开 / 收起应用音量面板；顶栏自身高度保持不变，面板为独立小窗口
 void SetVolumeOpen(AppState& s, bool open) {
     if (s.volumeOpen == open) {
         return;
     }
     s.volumeOpen = open;
     if (open) {
-        // 展开时立即补解析一次：即使目标应用先前无声（解析不到会话），
-        // 此时也会解析成功/启动面板展开期轮询，滑条尽快恢复可用
-        ResolveVolumeSession(s);
+        // 展开瞬间枚举一次：谁是"正在播放声音的应用"以此刻为准
+        s.volumeScroll = 0;
+        s.volumeHoverRow = -1;
+        s.volumeHoverPart = kAudioPartNone;
+        s.volumeDragging = false;
+        s.volumeDragRow = -1;
+        RefreshAudioApps(s);
         ShowVolumePanel(s);
+        // 展开期间短轮询：新应用开始出声自动出现、停止出声自动消失
+        SetTimer(s.hwnd, kAudioRefreshTimerId, kAudioRefreshMs, nullptr);
     } else {
-        // 面板关闭即停轮询（零轮询：无声应用常驻聚焦也无后台开销）
-        KillTimer(s.hwnd, kVolumeRetryTimerId);
+        // 面板关闭即停轮询（零轮询），并释放会话引用（下次展开重新枚举）
+        KillTimer(s.hwnd, kAudioRefreshTimerId);
+        s.volumeDragging = false;
+        s.volumeDragRow = -1;
         HideVolumePanel(s);
+        s.audioApps.clear();
     }
 }
 
@@ -3308,27 +3945,6 @@ void DrawClock(Graphics& g, AppState& s, const RectF& r) {
     }
 }
 
-// 滑块上的音量百分比文本
-void DrawVolumePercent(Graphics& g, AppState& s, const RectF& r, float value,
-                       bool ready) {
-    if (!ready) {
-        return;
-    }
-    const float k = s.scale;
-    FontFamily family(L"Segoe UI");
-    Gdiplus::Font font(&family, 12.0f * k, FontStyleRegular, UnitPixel);
-
-    wchar_t text[16] = {};
-    swprintf_s(text, L"%d%%", static_cast<int>(value * 100.0f + 0.5f));
-
-    StringFormat sf;
-    sf.SetAlignment(StringAlignmentFar);
-    sf.SetLineAlignment(StringAlignmentCenter);
-
-    SolidBrush brush(Color(220, 255, 255, 255));
-    g.DrawString(text, -1, &font, r, &sf, &brush);
-}
-
 // 向 GraphicsPath 添加一个圆角矩形路径
 void AddRoundedRectPath(GraphicsPath& path, const RectF& r, float radius) {
     const float d = radius * 2.0f;
@@ -3470,7 +4086,7 @@ void DrawBar(AppState& s) {
     DrawVolumeGlyph(g, volR, k,
                     s.hoverButton == kHitVolume ? Color(255, 255, 255, 255)
                                                 : Color(200, 255, 255, 255),
-                    s.volumeMuted);
+                    AnyAudioAppMuted(s));
 
     // ---- Chrome 风格标签：从音量键右侧到右侧三键之间 ----
     LayoutTabs(s, s.tabs, &g);
@@ -3795,7 +4411,10 @@ bool CheckKeepTopFullscreen(AppState& s, bool force) {
     if (fullscreen == s.keepTopHidden) return false;  // 状态未变
     if (fullscreen) {
         s.keepTopHidden = true;
-        ShowWindow(s.hwnd, SW_HIDE);  // 全屏应用期间顶栏整体不显示
+        // 全屏应用期间顶栏整体不显示；应用音量面板是独立置顶窗口，
+        // 必须一并收起，否则会浮在全屏游戏/视频之上
+        SetVolumeOpen(s, false);
+        ShowWindow(s.hwnd, SW_HIDE);
     } else {
         s.keepTopHidden = false;
         ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
@@ -4376,7 +4995,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case kDockVolumePanelMsg:
-        // 左上角触发角点击：展开/收起音量面板（当前目标应用）。
+        // 左上角触发角点击：展开/收起应用音量面板（所有正在播放声音的应用）。
         // 与点击顶栏音量按钮同语义；顶栏自己的 LL 钩子已跳过角区，
         // 只此一条路径生效，不会双 toggle。
         if (s) {
@@ -4504,21 +5123,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (s) {
                 TickQuickSettingsAlign(*s);
             }
-        } else if (wParam == kVolumeRetryTimerId) {
-            // 目标进程的音频会话晚到（先无声后出声）：面板展开期间补解析。
-            // 解析成功即停；成功时刷新顶栏与音量面板，滑条/静音立即恢复可用
-            if (s->volumeReady || !s->volumeOpen) {
-                KillTimer(hwnd, kVolumeRetryTimerId);
+        } else if (wParam == kAudioRefreshTimerId) {
+            // 面板展开期间刷新应用列表：新应用开始出声自动出现、停止出声
+            // 自动消失、外部改的音量同步过来。拖动滑条期间跳过（避免把用户
+            // 正在调的值顶掉）；面板已关闭则停表（零轮询）。
+            if (!s->volumeOpen) {
+                KillTimer(hwnd, kAudioRefreshTimerId);
                 return 0;
             }
-            ResolveVolumeSession(*s);
-            if (s->volumeReady) {
-                DrawBarAndPresent(*s);
-                if (s->volumePanelHwnd && s->panelBitmap) {
-                    Graphics g(s->panelBitmap);
-                    DrawVolumePanelContent(g, *s);
-                    PresentVolumePanel(*s);
+            if (s->volumeDragging) {
+                return 0;
+            }
+            const int beforeHeight = ComputeAudioLayout(*s).height;
+            if (RefreshAudioApps(*s)) {
+                if (ComputeAudioLayout(*s).height != beforeHeight) {
+                    // 行数变了：面板高度/窗口尺寸跟着变，重建后备位图
+                    ShowVolumePanel(*s);
+                } else {
+                    RedrawAudioPanel(*s);
                 }
+                // 静音态可能变了：顶栏喇叭字形跟着刷新
+                DrawBarAndPresent(*s);
             }
         } else if (wParam == kClockTimerId) {
             // 层级低频自愈：让位态下被别的窗口插队时贴回目标窗口之下；
@@ -4568,6 +5193,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (CreateBacking(*s, w, h)) {
             DrawBarAndPresent(*s);
         }
+        // DPI 变了：应用音量面板的尺寸/坐标要按新 DPI 重新算一遍
+        if (s->volumeOpen) {
+            ShowVolumePanel(*s);
+        }
         return 0;
     }
 
@@ -4576,7 +5205,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd, kTargetRetryTimerId);
         KillTimer(hwnd, kTabRefreshDebounceTimerId);
         KillTimer(hwnd, kSlowRefreshTimerId);
-        KillTimer(hwnd, kVolumeRetryTimerId);
+        KillTimer(hwnd, kAudioRefreshTimerId);
         KillTimer(hwnd, kClockTimerId);
         KillTimer(hwnd, kChromeSyncGraceTimerId);
         KillTimer(hwnd, kQuickSettingsAlignTimerId);
@@ -4592,6 +5221,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             DestroyPanelBacking(*s);
             DestroyBacking(*s);
+            // 图标缓存持有 GDI+ 位图：必须在 GdiplusShutdown 之前释放
+            for (auto& item : s->audioIcons) {
+                delete item.second;
+            }
+            s->audioIcons.clear();
+            s->audioApps.clear();
         }
         PostQuitMessage(0);
         return 0;

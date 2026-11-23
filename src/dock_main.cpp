@@ -275,7 +275,7 @@ constexpr UINT kMsgDockDrag = WM_APP + 6;  // 低层鼠标钩子：固定区拖�
 // 顶栏本来就会无条件跟随系统前台，这条消息只是省掉一拍前台事件的延迟;
 // lParam = 目标窗口 HWND(0 = 无直接句柄,由顶栏重读当前前台)
 constexpr UINT kMsgTopBarFocus = WM_APP + 12;
-// → 顶栏:左上角触发角点击,请求展开/收起顶栏当前应用的音量面板
+// → 顶栏:左上角触发角点击,请求展开/收起顶栏的应用音量面板
 constexpr UINT kMsgTopBarVolumePanel = WM_APP + 13;
 // → 顶栏:自动收起联动。自动收起开启期间,顶栏层级跟随 Dock 展开/收起
 // (Dock 展开=顶栏与 Dock 一样置顶并覆盖所有窗口,含当前聚焦窗口,wParam=1;
@@ -353,7 +353,7 @@ constexpr WPARAM kHookClickDockLeft = 1;      // Dock 图标左键（切换/打�
 constexpr WPARAM kHookClickDockMiddle = 2;    // Dock 图标中键（关闭应用）
 constexpr WPARAM kHookClickStart = 3;         // 左下角开始按钮
 constexpr WPARAM kHookClickShowDesktop = 4;   // 右下角显示桌面
-constexpr WPARAM kHookClickTopLeftVolume = 5; // 左上角触发角：顶栏音量面板
+constexpr WPARAM kHookClickTopLeftVolume = 5; // 左上角触发角：应用音量面板
 
 // 启动台拖入固定（WM_COPYDATA 自定协议）：“DOCK” 魔数，lpData = UTF-16 路径
 constexpr DWORD kDesktopDockPinMagic =
@@ -2777,7 +2777,7 @@ bool InCornerZone(POINT pt, bool left) {
 
 // 左上角触发角（主屏物理坐标；同尺寸，贴屏幕左上缘）。
 // 注意与左下/右下角的竖直判据相反：上边缘从 y=0 向下延伸 h。
-// 点击 = 展开/收起顶栏当前应用的音量面板。
+// 点击 = 展开/收起顶栏的应用音量面板。
 bool InTopLeftCornerZone(POINT pt) {
     const int w = MulDiv(kShowDesktopWLogical, g_state.dpi, 96);
     const int h = MulDiv(kShowDesktopHLogical, g_state.dpi, 96);
@@ -3134,7 +3134,7 @@ LRESULT CALLBACK ShowDesktopHookProc(int code, WPARAM wParam, LPARAM lParam) {
             const bool isDown =
                 wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONDBLCLK;
             if (isDown && InTopLeftCornerZone(pt)) {
-                // 左上角触发角：展开/收起顶栏当前应用的音量面板。
+                // 左上角触发角：展开/收起顶栏的应用音量面板。
                 // 顶栏让位时（当前聚焦窗口压着它）角区被应用窗口盖住，
                 // 只有角部全局钩子才能保证"窗口盖住顶栏也能触发"
                 // （与左下/右下角一致）。
@@ -9563,7 +9563,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (wParam == kHookClickShowDesktop) {
                 ToggleShowDesktop();
             } else if (wParam == kHookClickTopLeftVolume) {
-                // 左上角触发角：请求顶栏展开/收起当前应用的音量面板
+                // 左上角触发角：请求顶栏展开/收起应用音量面板
                 HWND bar = FindWindowW(L"DesktopTopBarWindow", nullptr);
                 if (bar && IsWindow(bar)) {
                     PostMessageW(bar, kMsgTopBarVolumePanel, 0, 0);

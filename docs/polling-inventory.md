@@ -103,7 +103,7 @@ Dock 线程上另有**常驻阻塞/事件**源，不算轮询：
 | 1 `kTabRefreshTimerId` | 200 ms | 否（新建窗口/抢焦点待定态，≤10 s） | 同上 + `ForceForegroundWindow` 重试 | 瞬间 ~1.5% 单核 |
 | 2 `kTargetRetryTimerId` | 150 ms×5 | 否 | `UpdateTarget` + 整窗重绘 | 瞬态 |
 | 3 `kTabRefreshDebounceTimerId` | 100 ms 一次性 | 否 | 事件抖动合并后一次刷新 | 瞬态 |
-| 6 `kVolumeRetryTimerId` | 1500 ms | 否（音量面板开着且无音频会话） | COM 音频会话枚举 + 全进程快照 | 0.5~5 ms，瞬态 |
+| 6 `kAudioRefreshTimerId` | 800 ms | 否（应用音量面板展开期间） | 重枚举默认播放设备的音频会话（`IAudioSessionEnumerator`；每会话 `GetState`/`GetProcessId`/`QueryFullProcessImageNameW`/`GetMasterVolume`/`GetMute`），按 exe 归并成"正在出声的应用"；列表或音量有变化才重绘。拖动某行滑条期间整拍跳过 | 约 0.3~1 ms/次，瞬态（面板关闭即停，零轮询） |
 | 7 `kChromeSyncGraceTimerId` | 4000 ms 一次性 | 否 | 断线后回落窗口枚举 | 瞬态 |
 | 8 `kQuickSettingsAlignTimerId` | 20 ms→250 ms | 否（快速设置面板打开） | `GetWindowRect`×2 + `CreateRectRgn`/`GetWindowRgn`/`GetRgnBox`，必要时 `SetWindowPos` | 10~25 µs/次，瞬态 |
 
