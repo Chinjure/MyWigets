@@ -3,7 +3,7 @@
 # 做法：把光标放到 Dock 栏上（SendInput，钩子可见），然后每 90ms 投递一次
 # 水平滚轮（WM_MOUSEHWHEEL）—— 每次都会重置「抬手静默」定时器，所以整个
 # 截图期间选取态一直保持；滑动进行中把 Dock 区域抓成 PNG。
-# 抓完停止投递，静默 300ms 后 Dock 会自己落定并打开选中应用（这是正常行为）。
+# 抓完停止投递，静默 800ms（SwipeCommitMs）后 Dock 会自己落定并打开选中应用（这是正常行为）。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\dock_swipe_shot.ps1
@@ -107,6 +107,6 @@ for ($i = 0; $i -lt $Steps; $i++) {
 }
 
 if (-not $captured) { Write-Warning '没有截到图' ; exit 1 }
-Write-Host '[i] 事件停止投递：静默 300ms 后 Dock 会落定并打开选中应用（正常行为）'
-Start-Sleep -Milliseconds 400
+Write-Host '[i] 事件停止投递：静默 800ms（SwipeCommitMs）后 Dock 会落定并打开选中应用（正常行为）'
+Start-Sleep -Milliseconds 950
 Write-Host ("[i] 完成：{0} ({1} 字节)" -f $Out, (Get-Item $Out).Length)

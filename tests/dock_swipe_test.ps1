@@ -7,8 +7,9 @@
 # 验证点：
 #   1. 光标在 Dock 栏上时，水平滚轮开始一次「滑动选取」（日志 [滑动切换] 开始）
 #   2. 物理鼠标全程不动（选中态由 Dock 自己画的白色选中圈表达，不是鼠标指针）
-#   3. 静默 260ms（模拟松开双指）后落定并打开选中应用（日志 [滑动切换] 松手选中）
-#   4. 滑动开始后把光标移出 Dock，静默后必须取消、不打开任何窗口
+#   3. 静默 800ms（注册表 SwipeCommitMs）后落定并打开选中应用（日志 松手选中）
+#   4. 手指停在触摸板上不动（滑两格 → 停 600ms → 再滑两格）不得中途落定
+#   5. 滑动开始后把光标移出 Dock，必须取消、不打开任何窗口
 #
 # 视觉验证（白色选中圈）见 tests\dock_swipe_shot.ps1 —— 那边会在滑动进行中
 # 截一张 Dock 区域的图，便于确认圈的形状/位置。
@@ -174,9 +175,8 @@ foreach ($d in $deltas) {
     Start-Sleep -Milliseconds 45
     Post-Swipe $d
     Start-Sleep -Milliseconds 60
-    $mid = Get-Cursor
-    # 抬手：保持不动等静默判定（kSwipeCommitIdleMs = 260ms）
-    Start-Sleep -Milliseconds 700
+    # 抬手：保持不动等静默兜底（注册表 SwipeCommitMs，默认 800ms）
+    Start-Sleep -Milliseconds 1200
     $after = Get-Cursor
     $lines = Read-NewLog $mark
     $started = @($lines | Where-Object { $_.Contains('[滑动切换] 开始') })
@@ -198,6 +198,31 @@ foreach ($d in $deltas) {
         Write-Host '        提示：完全没收到事件 —— 大概率是光标在发消息前已被移走' -ForegroundColor Yellow
     }
     $results += [pscustomobject]@{ Delta = $d; Started = $started.Count; Committed = $committed.Count; Picked = $picked; Ok = $ok; Skipped = $false }
+}
+
+# ---- 1.5) 关键回归：手指停在触摸板上"思考"（不松手）不能打开应用 ----
+# 滑两格 → 静默 600ms（< 800ms 兜底窗口、指针不动）→ 再滑两格 → 等落定。
+# 正确行为：全程只有一次「开始」、一次「落定」，说明中间的停顿没有被当成抬手。
+$mark = Read-LogCount
+$ok15 = $true
+if (-not (Hold-Cursor $barX $barY)) {
+    Write-Host '[1.5] 跳过：光标无法停在 Dock 上（有其它输入在抢）' -ForegroundColor Yellow
+} else {
+    Post-Swipe 240
+    Start-Sleep -Milliseconds 40
+    Post-Swipe 240
+    Start-Sleep -Milliseconds 600        # 手上的停顿：不许落定
+    $paused = @(Read-NewLog $mark | Where-Object { $_.Contains('[滑动切换] 松手选中') }).Count
+    Post-Swipe 240
+    Start-Sleep -Milliseconds 40
+    Post-Swipe 240
+    Start-Sleep -Milliseconds 1200       # 这次才是真的抬手
+    $lines = Read-NewLog $mark
+    $started15 = @($lines | Where-Object { $_.Contains('[滑动切换] 开始') }).Count
+    $committed15 = @($lines | Where-Object { $_.Contains('[滑动切换] 松手选中') }).Count
+    $ok15 = ($paused -eq 0 -and $started15 -eq 1 -and $committed15 -eq 1)
+    Write-Host ("[1.5] 停顿 600ms：停顿期间落定={0}（必须 0）  全程 开始={1} 落定={2}（各 1）  {3}" -f `
+        $paused, $started15, $committed15, $(if ($ok15) { 'OK' } else { 'FAIL' }))
 }
 
 # ---- 2) 反向验证：滑动开始后把光标移出 Dock，静默后必须取消、不打开窗口 ----
@@ -223,7 +248,9 @@ if (-not $KeepForeground) {
 }
 
 Write-Host ''
-$failed = @($results | Where-Object { -not $_.Ok }).Count + $(if ($ok2) { 0 } else { 1 })
+$failed = @($results | Where-Object { -not $_.Ok }).Count + `
+    $(if ($ok15) { 0 } else { 1 }) + `
+    $(if ($ok2) { 0 } else { 1 })
 $skipped = @($results | Where-Object { $_.Skipped }).Count
 if ($failed -gt 0) {
     Write-Host ("结论：{0} 项失败（日志尾部见下）" -f $failed) -ForegroundColor Red
@@ -234,4 +261,4 @@ if ($skipped -gt 0) {
     Write-Host ("结论：通过，但有 {0} 项因输入冲突被跳过（空闲时重跑可得到完整结果）" -f $skipped) -ForegroundColor Yellow
     exit 0
 }
-Write-Host '结论：全部通过（滑动选取 → 白色选中圈移动、物理光标不动 → 静默落定 → 打开窗口；中途离开 Dock 会取消）' -ForegroundColor Green
+Write-Host '结论：全部通过（滑动选取 → 白色选中圈移动、物理光标不动 → 停顿不误判 → 抬手落定打开窗口；中途离开 Dock 会取消）' -ForegroundColor Green

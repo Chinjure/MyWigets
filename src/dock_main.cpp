@@ -247,9 +247,17 @@ constexpr int kSwipeStepDelta = 240;
 // 单次滚轮事件最多推进几格：驱动突发（一次事件带上千增量）时防止选中项
 // 一步跳飞整个 Dock。
 constexpr int kSwipeMaxStepsPerEvent = 3;
-// 「松开双指」没有系统消息：滚轮事件静默这么久即判定抬手 —— 落定选中项并
-// 打开它的窗口（触控板双指滑动期间事件连续到达，抬手后立即静默）。
-constexpr ULONGLONG kSwipeCommitIdleMs = 260;
+// 「松开双指」没有系统消息，用两个互补信号判定手势结束：
+//   1. 主信号 —— 物理指针动了：Precision Touchpad 在做双指平移时会把指针
+//      冻住，一旦指针移动就说明手指已经离开触控板（抬手后随手一动立刻落定，
+//      不必等超时）。见 FrameTick 的「抬手：指针移动」。
+//   2. 兜底 —— 滚轮事件静默 kSwipeCommitIdleMs：抬手后不动鼠标也能落定。
+// 这个窗口必须远大于「手指停在触摸板上思考」的停顿（早期 260ms 太小，停一下
+// 就打开应用），宁可抬手后多等一会，也不能在用户还在滑的时候抢跑。
+// 注册表 Dock\SwipeCommitMs 可覆盖（200~3000，5s 内生效）。
+constexpr ULONGLONG kSwipeCommitIdleMs = 800;
+// 指针移动多少像素算「手指已离开触控板」：吸收驱动抖动/触控板噪声。
+constexpr int kSwipeLiftMovePx = 6;
 
 // 事件驱动消息（WinEvent 回调/注册表监听线程 → 主窗口）
 constexpr UINT kMsgRefresh = WM_APP + 1;   // 窗口集合/托盘状态可能变化，合并刷新
@@ -569,12 +577,17 @@ struct AppState {
     // ---- 触控板双指左右滑动切换应用（光标在 Dock 上时生效，见「滑动切换」一节）----
     bool swipeActive = false;   // 滑动选取进行中（已有一个选中项）
     // 当前选中的应用（items 下标；-1 = 无）。选中项是滑动状态的唯一真相：
-    // 物理光标只是被带到它上面（借用悬停放大/名称提示做选中指示）。
+    // 选中态由绘制层的白色选中圈表达（物理鼠标不动）。
     size_t swipeIndex = static_cast<size_t>(-1);
     int swipeAccum = 0;         // 未满一格的滚轮增量累计（每 kSwipeStepDelta 走一格）
     // 方向翻转（注册表 Dock\SwipeInvert）：触控板驱动的水平滚动方向与「自然
     // 滚动」设置因设备而异，方向反了就把它设成 1，无需重新编译。
     bool swipeInvert = false;
+    // 抬手兜底窗口（注册表 Dock\SwipeCommitMs，默认 kSwipeCommitIdleMs）
+    ULONGLONG swipeCommitMs = kSwipeCommitIdleMs;
+    // 最近一次滚轮事件时的指针位置：指针一移动即判定「手指已离开触控板」
+    // （双指平移期间 Pointer 被驱动冻住，见 FrameTick 的抬手判定）。
+    POINT swipeCursorAt{};
 
     MenuEntry menu[512];
     int menuCount = 0;
@@ -1270,6 +1283,12 @@ void LoadConfig(AppState& s, bool* existed) {
     // 双指滑动切换的方向（设备相关）：默认 0，方向反了改成 1 即可，
     // 由 ReloadDockConfigFromRegistry 每 5s 拉回（无需重启）。
     s.swipeInvert = ReadRegDword(key, L"SwipeInvert", 0) != 0;
+    // 抬手兜底窗口：手指停在触摸板上思考的停顿不能误判成抬手，
+    // 默认 800ms，200~3000 可调。
+    s.swipeCommitMs = std::clamp<ULONGLONG>(
+        ReadRegDword(key, L"SwipeCommitMs",
+                     static_cast<DWORD>(kSwipeCommitIdleMs)),
+        200, 3000);
     RegCloseKey(key);
 }
 
@@ -7880,15 +7899,18 @@ void HandleSwipeWheel(AppState& s, int delta) {
             Logf(L"[滑动切换] 开始：delta=%d 方向=%d 候选=%zu 项",
                  delta, sign, SwipeCandidates(s).size());
         }
-        SetFrameCadence(s, true);  // 空闲已停帧：光标移动要一帧刷新悬停/放大
+        SetFrameCadence(s, true);  // 空闲已停帧：选中圈要重绘
     } else if (!s.swipeActive) {
         return;  // 还没走满一格、也没在选取中：无事可做
     }
-    // 抬手判定：每个被接管的事件都重置一次性定时器（含没走满一格的慢滑），
-    // 静默 kSwipeCommitIdleMs 即落定。
+    // 抬手判定之一：记下本事件的指针位置，FrameTick 一旦发现指针移动就判定
+    // 手指已离开触控板（双指平移期间驱动把指针冻住），立即落定。
+    s.swipeCursorAt = cp;
+    // 抬手判定之二（兜底）：每个被接管的事件都重置一次性定时器（含没走满一格
+    // 的慢滑），静默 s.swipeCommitMs 才落定 —— 手指停在板上思考不会抢跑。
     KillTimer(s.hwnd, kSwipeTimerId);
     SetTimer(s.hwnd, kSwipeTimerId,
-             static_cast<UINT>(kSwipeCommitIdleMs), nullptr);
+             static_cast<UINT>(s.swipeCommitMs), nullptr);
 }
 
 void CloseAllWindowsOf(DockItem& item) {
@@ -8768,6 +8790,25 @@ void DoPoll(AppState& s) {
 void FrameTick(AppState& s) {
     HealMinimizedSuiteWindows();  // 保底（事件路径之外的兜底检查）
 
+    // 滑动选取的「抬手」主判定：物理指针一动就说明手指已经离开触控板。
+    // Precision Touchpad 在做双指平移时会把指针冻住（滚动与指针移动互斥），
+    // 所以「滚轮事件还在来、指针却动了」= 手势已结束；抬手后随手一动立即
+    // 落定，不必等 s.swipeCommitMs 的静默兜底。反过来，手指停在板上思考
+    // （事件静默但指针没动）不会命中这里 —— 早期只靠 260ms 静默判定，
+    // 停一下就把应用打开了。
+    if (s.swipeActive) {
+        POINT cp{};
+        GetCursorPos(&cp);
+        const int dx = cp.x - s.swipeCursorAt.x;
+        const int dy = cp.y - s.swipeCursorAt.y;
+        if (dx * dx + dy * dy >
+            kSwipeLiftMovePx * kSwipeLiftMovePx) {
+            Logf(L"[滑动切换] 指针移动(%d,%d) → 判定手指已离开触控板，落定",
+                 dx, dy);
+            CommitSwipe(s);
+        }
+    }
+
     // 自动收起动画：收起 = 窗口向下滑出屏幕底边，展开 = 从屏幕底边升起
     // （缓动收敛；菜单打开期间保持展开以便操作）
     {
@@ -8829,9 +8870,12 @@ void FrameTick(AppState& s) {
 
     // 动画/弹跳收敛后即停帧（零唤醒）；状态翻转由事件路径踢帧重启。
     // 拖拽重排期间帧驱动必须持续：插入位/幽灵槽随光标实时更新。
+    // 滑动选取期间同样必须持续：抬手主判定（指针是否移动）就在帧上做，
+    // 停帧会让「抬手后随手一动」落到静默兜底上，白等 800ms。
     SetFrameCadence(s, animating || collapseAnimating ||
                            !s.pendingLaunches.empty() ||
-                           s.dragPhase == DockDragPhase::Dragging);
+                           s.dragPhase == DockDragPhase::Dragging ||
+                           s.swipeActive);
 }
 
 // 配置轮询（2s）：把注册表里被外部改动过的 Dock 配置拉回来。
@@ -8863,6 +8907,10 @@ bool ReloadDockConfigFromRegistry(AppState& s) {
                      s.serviceGuardEnabled ? 1 : 0) != 0;
     const bool swipeInvert =
         ReadRegDword(key, L"SwipeInvert", s.swipeInvert ? 1 : 0) != 0;
+    const ULONGLONG swipeCommitMs = std::clamp<ULONGLONG>(
+        ReadRegDword(key, L"SwipeCommitMs",
+                     static_cast<DWORD>(s.swipeCommitMs)),
+        200, 3000);
     RegCloseKey(key);
 
     bool changed = false;
@@ -8917,6 +8965,12 @@ bool ReloadDockConfigFromRegistry(AppState& s) {
         s.swipeInvert = swipeInvert;
         Logf(L"[滑动切换] 方向反转被外部改为 %d（双指右滑 = %ls）",
              s.swipeInvert ? 1 : 0, s.swipeInvert ? L"选中项向左" : L"选中项向右");
+        changed = true;
+    }
+    if (swipeCommitMs != s.swipeCommitMs) {
+        s.swipeCommitMs = swipeCommitMs;
+        Logf(L"[滑动切换] 抬手兜底窗口被外部改为 %llu ms",
+             static_cast<unsigned long long>(s.swipeCommitMs));
         changed = true;
     }
     return changed;
