@@ -598,6 +598,8 @@ struct AppState {
     // 触摸板接触数（RawInput HID，见「触控板接触状态」一节）：
     // -1 = 还没收到报告；0 = 没有手指；>0 = 手指按着。抬手判定只看它。
     int ptpContacts = -1;
+    int ptpTips = -1;               // 最近一次采样里 Tip Switch 断言数（手指数）
+    int swipeTipsSeen = 0;          // 本次选取期间见过的最大手指数（抬手判定基准）
     bool swipeSawContact = false;   // 本次选取期间见过接触数 > 0
     bool swipeSilentLogged = false; // 「静默到期但手指还在」只记一条日志
     int swipeMaxContacts = 0;       // 本次选取期间见过的最大接触数（下降基准）
@@ -7846,6 +7848,7 @@ void CommitSwipe(AppState& s) {
     s.swipeIndex = static_cast<size_t>(-1);
     s.swipeAccum = 0;
     s.swipeDropSince = 0;
+    s.ptpDiagUntil = GetTickCount64() + 4000;  // 诊断：抬手后 4s 的上报
     KillTimer(s.hwnd, kSwipeTimerId);
     KillTimer(s.hwnd, kSwipeDropTimerId);
     if (idx >= s.items.size() || !SwipeCandidate(s.items[idx])) return;
@@ -7932,6 +7935,9 @@ void HandleSwipeWheel(AppState& s, int delta) {
             // 接触数基准：两指手势从 >=2 开始；起点就报 1 的设备也留出下降空间
             s.swipeMaxContacts = s.ptpContacts > 0 ? s.ptpContacts : 1;
             s.swipeDropSince = 0;
+            // 抬手基准：起手时手指一定在板上（滚动事件就是它产生的），先用
+            // 当前采样值垫底，避免第一帧到达之前抬手时基准还是 0。
+            s.swipeTipsSeen = s.ptpTips > 0 ? s.ptpTips : 0;
             KillTimer(s.hwnd, kSwipeDropTimerId);
             Logf(L"[滑动切换] 开始：delta=%d 方向=%d 候选=%zu 项 接触=%d",
                  delta, sign, SwipeCandidates(s).size(), s.ptpContacts);
@@ -8012,24 +8018,61 @@ PHIDP_PREPARSED_DATA PreparsedForDevice(HANDLE dev) {
     return pp;
 }
 
-// 接触数变化：两指手势结束（接触数自峰值下降并稳定片刻，或直接归零）→ 立即
-// 落定；手指还按着（接触数仍在峰值）→ 永不落定 —— 用户口径：不抬手不确认。
-void OnPtpContactCount(AppState& s, int contacts) {
-    const int prev = s.ptpContacts;
+// 数"有多少根手指真的落在板上"：PTP 每根手指一个 Link Collection，集合里
+// 有 Tip Switch（button usage 0x42）——手指一抬起它立刻清零，比 Contact
+// Count 准（本机 Contact Count 在抬手后仍停在 1）。返回 -1 = 这台设备没有
+// 按钮类字段可用。
+int CountTipSwitches(PHIDP_PREPARSED_DATA pp, const BYTE* report, UINT len) {
+    int down = 0;
+    bool anyCap = false;
+    USAGE usages[16];
+    for (USHORT link = 1; link <= 12; ++link) {
+        ULONG count = 16;  // HidP_GetUsages 的 UsageLength 是 ULONG
+        const NTSTATUS st = HidP_GetButtons(
+            HidP_Input, 0x0D, link, usages, &count, pp,
+            const_cast<PCHAR>(reinterpret_cast<const char*>(report)), len);
+        if (st != HIDP_STATUS_SUCCESS) continue;
+        anyCap = true;
+        for (ULONG i = 0; i < count; ++i) {
+            if (usages[i] == 0x42) ++down;  // Tip Switch：手指落下
+        }
+    }
+    return anyCap ? down : -1;
+}
+
+// 一次接触采样：contacts = Contact Count，tips = 落在板上的手指数
+// （Tip Switch 断言数；-1 = 该设备没有按钮字段）。判定顺序：
+//   1. tips == 0 且本次选取期间见过手指落下 → 抬手（最准，立即落定）
+//   2. contacts == 0 → 抬手（标准 PTP 的归零帧）
+//   3. tips 不可用 → 退回"接触数自峰值下降并稳定 kSwipeDropConfirmMs"
+void OnPtpContactSample(AppState& s, int contacts, int tips) {
+    const int prevContacts = s.ptpContacts;
+    const int prevTips = s.ptpTips;
     s.ptpContacts = contacts;
+    s.ptpTips = tips;
     if (contacts > 0) s.swipeSawContact = true;
-    if (contacts != prev && s.swipeActive) {
-        Logf(L"[滑动切换] 接触数 %d → %d（%ls）", prev, contacts,
-             contacts > 0 ? L"手指在板上" : L"已离开触摸板");
+    if (tips > 0) s.swipeTipsSeen = std::max(s.swipeTipsSeen, tips);
+    if (contacts != prevContacts || tips != prevTips) {
+        Logf(L"[滑动切换] 采样：接触数 %d → %d，手指 %d → %d", prevContacts,
+             contacts, prevTips, tips);
     }
     if (!s.swipeActive) return;
 
-    // 归零：标准 PTP 的抬手帧，最干净的证据
+    // 1) Tip Switch 全部抬起 = 手指离开触摸板（唯一不靠猜的抬手信号）
+    if (tips == 0 && s.swipeTipsSeen > 0) {
+        Logf(L"[滑动切换] 手指全部抬起（Tip Switch 0，峰值 %d 指）→ 落定",
+             s.swipeTipsSeen);
+        CommitSwipe(s);
+        return;
+    }
+    // 2) 接触数归零
     if (contacts == 0) {
         Logf(L"[滑动切换] 手指离开触摸板（接触 0）→ 落定");
         CommitSwipe(s);
         return;
     }
+    // 3) 没有 Tip Switch 字段才退回接触数下降（见 kSwipeDropConfirmMs 注释）
+    if (s.swipeTipsSeen > 0) return;
     // 出现更高的接触数：峰值上移，撤销进行中的"下降"
     if (contacts > s.swipeMaxContacts) {
         s.swipeMaxContacts = contacts;
@@ -8092,7 +8135,7 @@ void HandlePtpRawInput(AppState& s, LPARAM lParam) {
         // Count=0 那一帧，只能靠这份记录回答（本机实测从不报 0，抬手只到 1）。
         // 限频 100ms、每次选取最多 80 行，避免刷爆日志。
         const ULONGLONG now = GetTickCount64();
-        if (s.swipeActive && s.ptpDiagLines < 80 &&
+        if ((s.swipeActive || now < s.ptpDiagUntil) && s.ptpDiagLines < 80 &&
             now - s.ptpDiagLastLog >= 100) {
             s.ptpDiagLastLog = now;
             ++s.ptpDiagLines;
@@ -8107,7 +8150,9 @@ void HandlePtpRawInput(AppState& s, LPARAM lParam) {
 
         if (st != HIDP_STATUS_SUCCESS) continue;
         g_ptp.sawReport = true;
-        OnPtpContactCount(s, static_cast<int>(contacts));
+        // Tip Switch 落在板上 = 手指真的按着；抬起即清零（抬手的最准信号）
+        OnPtpContactSample(s, static_cast<int>(contacts),
+                           CountTipSwitches(pp, report, hid.dwSizeHid));
     }
 }
 
@@ -9440,7 +9485,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // 测试钩子：注入一次接触数上报（见 kMsgPtpTestContact）。
         case kMsgPtpTestContact:
-            OnPtpContactCount(*s, static_cast<int>(wParam));
+            // wParam = MAKELONG(contacts, tips)：低 16 位接触数，高 16 位手指数
+            OnPtpContactSample(*s, static_cast<int>(LOWORD(wParam)),
+                               static_cast<int>(HIWORD(wParam)));
             return 0;
 
         // 触摸板接触上报（RawInput HID）：只用来判断「手指是否还按在板上」，

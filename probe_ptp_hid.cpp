@@ -107,10 +107,11 @@ int main(int argc, char** argv) {
             if (caps.UsagePage == 0x0D) {
                 std::printf("== %ls\n", detail->DevicePath);
                 std::printf("   usage=%04X:%04X  inLen=%u  outLen=%u  featLen=%u  "
-                            "valueCaps=%u  linkCollections=%u\n",
+                            "valueCaps=%u  buttonCaps=%u  linkCollections=%u\n",
                             caps.UsagePage, caps.Usage, caps.InputReportByteLength,
                             caps.OutputReportByteLength, caps.FeatureReportByteLength,
-                            caps.NumberInputValueCaps, caps.NumberLinkCollectionNodes);
+                            caps.NumberInputValueCaps, caps.NumberInputButtonCaps,
+                            caps.NumberLinkCollectionNodes);
 
                 USHORT n = caps.NumberInputValueCaps;
                 if (n) {
@@ -127,6 +128,27 @@ int main(int argc, char** argv) {
                                         c.UsagePage, usage, UsageName(usage),
                                         c.ReportID, c.LinkCollection, c.BitSize,
                                         c.ReportCount, c.LogicalMin, c.LogicalMax);
+                        }
+                    }
+                }
+
+                // 按钮类字段（Tip Switch 0x42 / Confidence 0x47 / In Range 0x32
+                // 等都在 button caps 里，不在 value caps 里 —— 这正是上一版漏读
+                // 的部分：每根手指的"抬起"由 Tip Switch 表达）。
+                USHORT bn = caps.NumberInputButtonCaps;
+                if (bn) {
+                    std::vector<HIDP_BUTTON_CAPS> b(bn);
+                    if (HidP_GetButtonCaps(HidP_Input, b.data(), &bn, pp) ==
+                        HIDP_STATUS_SUCCESS) {
+                        for (USHORT k = 0; k < bn; ++k) {
+                            const auto& c = b[k];
+                            const USAGE usage =
+                                c.IsRange ? c.Range.UsageMin : c.NotRange.Usage;
+                            std::printf("   button page=%04X usage=%04X report=%u link=%u "
+                                        "count=%u bitField=0x%04X\n",
+                                        c.UsagePage, usage, c.ReportID,
+                                        c.LinkCollection, c.ReportCount,
+                                        c.BitField);
                         }
                     }
                 }

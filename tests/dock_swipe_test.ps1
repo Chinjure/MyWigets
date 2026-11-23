@@ -129,9 +129,11 @@ function Post-Swipe([int]$d) {
     [Swipe]::PostMessageW($hwnd, $WM_MOUSEHWHEEL, $wp, [IntPtr]::Zero) | Out-Null
 }
 
-# 注入一次接触数上报（测试钩子 kMsgPtpTestContact = WM_APP + 24 = 0x8018）
-function Post-Contact([int]$n) {
-    [Swipe]::PostMessageW($hwnd, 0x8018, [IntPtr]$n, [IntPtr]::Zero) | Out-Null
+# 注入一次接触采样（测试钩子 kMsgPtpTestContact = WM_APP + 24 = 0x8018）
+# wParam = MAKELONG(contacts, tips)：tips = Tip Switch 断言数（真实手指数）
+function Post-Contact([int]$contacts, [int]$tips) {
+    $wp = [int64]($contacts -band 0xFFFF) -bor ([int64]($tips -band 0xFFFF) -shl 16)
+    [Swipe]::PostMessageW($hwnd, 0x8018, [IntPtr]$wp, [IntPtr]::Zero) | Out-Null
 }
 
 # 收掉未落定的选取（窗口消息路径：WndProc 里任何点击都先 CancelSwipe，
@@ -221,9 +223,9 @@ foreach ($d in $deltas) {
     Start-Sleep -Milliseconds 60
     # 抬手：自动化没法真把手指放上触摸板，用测试钩子注入接触数上报
     # （两指 → 一指），复现真实设备抬手时的上报序列。
-    Post-Contact 2
+    Post-Contact 2 2
     Start-Sleep -Milliseconds 50
-    Post-Contact 1
+    Post-Contact 1 0
     Start-Sleep -Milliseconds 700
     $after = Get-Cursor
     $lines = Read-NewLog $mark
@@ -258,13 +260,13 @@ if (-not (Hold-Cursor $barX $barY)) {
     Post-Swipe 240
     Start-Sleep -Milliseconds 40
     Post-Swipe 240
-    Post-Contact 2
+    Post-Contact 2 2
     Start-Sleep -Milliseconds 600        # 手上的停顿：接触数仍为峰值，不许落定
     $paused = @(Read-NewLog $mark | Where-Object { $_.Contains('[滑动切换] 松手选中') }).Count
     Post-Swipe 240
     Start-Sleep -Milliseconds 40
     Post-Swipe 240
-    Post-Contact 1                       # 抬手
+    Post-Contact 1 0                     # 抬手（Tip Switch 清零）
     Start-Sleep -Milliseconds 700
     $lines = Read-NewLog $mark
     $started15 = @($lines | Where-Object { $_.Contains('[滑动切换] 开始') }).Count
