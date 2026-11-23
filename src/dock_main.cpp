@@ -214,6 +214,7 @@ constexpr UINT_PTR kCollapseWatchTimerId = 5;  // 收起状态监视（诊断专
 constexpr UINT_PTR kSuspendTimerId = 6;       // 后台应用：宽限期/延后重试一次性定时器
 constexpr UINT_PTR kResidualTimerId = 7;      // 关闭后清理：一次性宽限到期
 constexpr UINT_PTR kResidualStartupTimerId = 8;  // 启动 30s 后一次性 sweep
+constexpr UINT_PTR kSwipeTimerId = 9;         // 滑动切换：抬手静默判定（一次性）
 constexpr ULONGLONG kResidualGraceMs = 5000;    // 可见关闭后等托盘/窗口落定
 constexpr ULONGLONG kResidualStartupSettleMs = 30000;  // 启动 sweep 前的稳定期
 constexpr ULONGLONG kResidualMinProcessAgeMs = 15000;  // 刚启动的 helper 不杀
@@ -237,6 +238,18 @@ constexpr ULONGLONG kSuspendLogRepeatMs = 30000;  // 同一应用失败日志限
 //     前台/顶栏目标事件；之后仍按 kSuspendGraceMs 计宽限。
 constexpr ULONGLONG kAltTabHoldMaxMs = 10000;
 constexpr ULONGLONG kAltTabSettleMs = 1500;
+// ---- 触控板双指左右滑动切换应用（实现见「滑动切换」一节）----
+// 一格 = 累计 kSwipeStepDelta 的水平滚轮增量。系统一格 = 120（约 48 逻辑像素
+// 的手指位移，与 launcher_main.cpp 的 kGesturePixelsPerWheel 同一标定）；
+// 取 2 格走一个图标 → 手指移约 1 英寸换一个应用，滑动距离与切换个数成正比
+// （跟手，不是固定步进）。改大 = 更迟钝，改小 = 更灵敏。
+constexpr int kSwipeStepDelta = 240;
+// 单次滚轮事件最多推进几格：驱动突发（一次事件带上千增量）时防止选中项
+// 一步跳飞整个 Dock。
+constexpr int kSwipeMaxStepsPerEvent = 3;
+// 「松开双指」没有系统消息：滚轮事件静默这么久即判定抬手 —— 落定选中项并
+// 打开它的窗口（触控板双指滑动期间事件连续到达，抬手后立即静默）。
+constexpr ULONGLONG kSwipeCommitIdleMs = 260;
 
 // 事件驱动消息（WinEvent 回调/注册表监听线程 → 主窗口）
 constexpr UINT kMsgRefresh = WM_APP + 1;   // 窗口集合/托盘状态可能变化，合并刷新
@@ -308,6 +321,11 @@ constexpr UINT kMsgAltTab = WM_APP + 21;
 // 保存/删除/重命名 hidden_apps.txt 时投递一次；主窗口重读并刷新 Dock。
 // 零轮询：没有文件变化时监听线程阻塞在内核里，不消耗 CPU。
 constexpr UINT kMsgHiddenConfigChanged = WM_APP + 22;
+// ← 触控板双指左右滑动（低层钩子拦截的水平滚轮 → 主窗口线程做选取）。
+// wParam = 带符号的滚轮增量 delta（高 16 位有符号，120 = 系统一格），
+// lParam = 光标屏幕坐标。钩子负责判定「光标在 Dock 上并吞掉原消息」，
+// 选取/移动光标/打开窗口全部在 UI 线程做（钩子线程只采集，与点击同一原则）。
+constexpr UINT kMsgDockSwipe = WM_APP + 23;
 
 // 固定区拖拽重排消息子类型（wParam）
 constexpr WPARAM kDockDragMove = 1;  // 按下后仍在按住 → 移动（UI 自行读取物理光标）
@@ -547,6 +565,16 @@ struct AppState {
     int dragInsertPos = -1;    // 目标插入位（“删除被拖项后”的可见固定槽序号 0..pinCount）
     RectF dragGhostRect{};     // 本帧空位幽灵槽（行内布局计算；空闲时为 0 尺寸）
     bool leftBtnDown = false;  // 钩子缺失回退路径：窗口自身左键消息记录的按住态
+
+    // ---- 触控板双指左右滑动切换应用（光标在 Dock 上时生效，见「滑动切换」一节）----
+    bool swipeActive = false;   // 滑动选取进行中（已有一个选中项）
+    // 当前选中的应用（items 下标；-1 = 无）。选中项是滑动状态的唯一真相：
+    // 物理光标只是被带到它上面（借用悬停放大/名称提示做选中指示）。
+    size_t swipeIndex = static_cast<size_t>(-1);
+    int swipeAccum = 0;         // 未满一格的滚轮增量累计（每 kSwipeStepDelta 走一格）
+    // 方向翻转（注册表 Dock\SwipeInvert）：触控板驱动的水平滚动方向与「自然
+    // 滚动」设置因设备而异，方向反了就把它设成 1，无需重新编译。
+    bool swipeInvert = false;
 
     MenuEntry menu[512];
     int menuCount = 0;
@@ -1239,6 +1267,9 @@ void LoadConfig(AppState& s, bool* existed) {
     }
     g_logEnabled.store(ReadRegDword(key, L"LogEnabled", 1) != 0,
                        std::memory_order_relaxed);
+    // 双指滑动切换的方向（设备相关）：默认 0，方向反了改成 1 即可，
+    // 由 ReloadDockConfigFromRegistry 每 5s 拉回（无需重启）。
+    s.swipeInvert = ReadRegDword(key, L"SwipeInvert", 0) != 0;
     RegCloseKey(key);
 }
 
@@ -3042,6 +3073,19 @@ LRESULT CALLBACK ShowDesktopHookProc(int code, WPARAM wParam, LPARAM lParam) {
             if (g_hookPressOnDock && g_hookLeftDownGlobal) {
                 PostMessageW(g_state.hwnd, kMsgDockDrag, kDockDragMove, 0);
             }
+        } else if (wParam == WM_MOUSEHWHEEL) {
+            // 触控板双指左右滑动 = 水平滚轮：光标在 Dock 上时转成「切换应用」
+            // 的选取事件（wParam = 带符号 delta，lParam = 光标屏幕坐标），并
+            // 吞掉原消息 —— 否则它会落到 Dock 窗口（无害）或下方窗口（误滚动）。
+            // 只在 Dock 已展开时接管：收起态下光标还贴在触发条上，此时滑动会
+            // 把选中项带到屏幕外看不见的图标上（展开由触碰触发条负责）。
+            if (g_state.collapseOffset < 1.0f && PointInDockOrStrip(pt)) {
+                const short delta = static_cast<short>(HIWORD(ms->mouseData));
+                PostMessageW(g_state.hwnd, kMsgDockSwipe,
+                             static_cast<WPARAM>(delta),
+                             MAKELPARAM(pt.x, pt.y));
+                return 1;
+            }
         } else if (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP ||
                    wParam == WM_LBUTTONDBLCLK) {
             // 双击的第二拍系统以 WM_LBUTTONDBLCLK 到达，语义等同“按下”：
@@ -4257,8 +4301,12 @@ bool UpdateLayoutOneFrame(AppState& s) {
     // 窗口 WM_MOUSEMOVE 的旁证，在分层窗口快速移动/输入队列附加异常时会残留
     // true，仅当低层钩子安装失败时才回退使用它（否则人已离开 Dock 仍横向
     // 移动会误触发悬停动画）。
-    const bool pointerActive = s.mouseOverDock ||
-                               (s.mouseInside && g_showDesktopHook == nullptr);
+    // 滑动选取期间一律不放大：选中态由白色选中圈（独立光标）表达，物理鼠标
+    // 的悬停放大若同时生效会出现「两个高亮」，图标尺寸随手指滑动抖动也会让
+    // 圈的位置不稳。
+    const bool pointerActive =
+        !s.swipeActive &&
+        (s.mouseOverDock || (s.mouseInside && g_showDesktopHook == nullptr));
 
     // ---- 目标缩放（悬停生效，悬停真值由 LL 钩子按光标物理位置维护，
     //     窗口事件在边缘/静止场景不可靠）----
@@ -4638,6 +4686,38 @@ void DrawFrame(Graphics& g, AppState& s) {
             }
             Pen ring(Color(200, 255, 255, 255), 1.5f * k);
             g.DrawPath(&ring, &gp);
+        }
+    }
+
+    // 第 3.6 层：滑动切换的「选中圈」—— Dock 自己的光标（不是鼠标指针）。
+    // 白圈绕选中应用图标一圈：先在圈外侧垫一道半透明深色描边（浅色壁纸/
+    // 白色图标上也留得住轮廓），再压一道白色主圈。圈随 s.swipeIndex 移动，
+    // 物理鼠标全程不动。
+    if (s.swipeActive && s.swipeIndex < n && !reordering) {
+        const GeomSlot& gm = s.geoms[s.swipeIndex];
+        if (gm.icon.Width > 0.f && gm.icon.Height > 0.f) {
+            const float inner = 2.5f * k;   // 圈与图标之间的呼吸间隙
+            const float outer = 2.0f * k;   // 深色垫圈再往外一档
+            const RectF ring(gm.icon.X - inner, gm.icon.Y - inner,
+                             gm.icon.Width + inner * 2.f,
+                             gm.icon.Height + inner * 2.f);
+            GraphicsPath shadow;
+            AddRoundRect(shadow,
+                         RectF(ring.X - outer, ring.Y - outer,
+                               ring.Width + outer * 2.f,
+                               ring.Height + outer * 2.f),
+                         13.0f * k);
+            Pen dark(Color(84, 0, 0, 0), 3.2f * k);
+            g.DrawPath(&dark, &shadow);
+
+            GraphicsPath rp;
+            AddRoundRect(rp, ring, 11.0f * k);
+            // 圈内极淡的白色填充：把图标从背景里轻轻托起来（跟随壁纸，
+            // 不破坏毛玻璃的高透观感）
+            SolidBrush glow(Color(22, 255, 255, 255));
+            g.FillPath(&glow, &rp);
+            Pen white(Color(246, 255, 255, 255), 2.4f * k);
+            g.DrawPath(&white, &rp);
         }
     }
 
@@ -7633,6 +7713,184 @@ void ToggleFocusOrLaunch(AppState& s, size_t idx, bool iconClick) {
     s.needsRedraw = true;
 }
 
+// ===== 触控板双指左右滑动：在「当前有窗口/托盘驻留」的应用之间切换 =====
+//
+// 交互（用户口径）：
+//   光标碰到 Dock 栏 → 双指左右滑动 → Dock 自己的白色选中圈（独立光标）沿
+//   图标逐个移动 → 手指离开（滚轮事件静默 kSwipeCommitIdleMs）→ 打开选中
+//   应用的全部窗口。
+//
+// 关键：这是**独立光标**，鼠标指针一动不动。早期实现用 SetCursorPos 拖动
+// 物理鼠标来"指示"选中项，用户明确否掉了：物理光标有自己的归属（用户手上
+// 的鼠标/触控板），Dock 不该抢。选中态完全由 s.swipeIndex + 白色圆角边框
+// 表达，绘制见 DrawFrame 的「滑动选中圈」。
+//
+// 事件来源两条互补路径（与点击同一套兜底思路）：
+//   1. 低层鼠标钩子拦截 WM_MOUSEHWHEEL → 投递 kMsgDockSwipe：Dock 是
+//      WS_EX_NOACTIVATE 分层窗，贴底空隙/下缘触发条上靠钩子保证收得到；
+//   2. 钩子缺失时窗口自身收到的 WM_MOUSEHWHEEL。
+//   钩子在时原滚轮消息已被吞掉，两条路径不会重复处理。
+//
+// 为什么不用 WM_GESTURE：双指平移在 Precision Touchpad 上由系统直接翻译成
+// 水平滚轮（WM_MOUSEHWHEEL），传统触控板 Elan/Synaptics 驱动同样如此；
+// WM_GESTURE 只覆盖单指/触摸屏的旧式手势，反而收不到双指滑动。
+
+// 「当前存在窗口的应用」：有顶层窗口（含最小化），或托盘驻留（窗口可能被
+// 应用自己藏起来，但确实在运行）。只有固定图标、进程没起来的条目不参与
+// 切换 —— 滑动选择器只列“已经在跑”的应用，与用户口径一致。
+bool SwipeCandidate(const DockItem& it) {
+    return !it.key.empty() && (it.hasWindow || it.trayMarked);
+}
+
+// 候选集合按 Dock 里的显示顺序（固定区在前，运行区在后），滑动时首尾相接。
+std::vector<size_t> SwipeCandidates(const AppState& s) {
+    std::vector<size_t> out;
+    out.reserve(s.items.size());
+    for (size_t i = 0; i < s.items.size(); ++i) {
+        if (SwipeCandidate(s.items[i])) out.push_back(i);
+    }
+    return out;
+}
+
+// 首格落点基准：当前悬停项（悬停项不是候选时取它右侧最近的候选）；没有悬停
+// 则取离光标最近的一个。之后一律以 swipeIndex 为基准推进，不受悬停漂移影响。
+int SwipeAnchorPos(const AppState& s, const std::vector<size_t>& cand) {
+    if (s.hoverIndex != static_cast<size_t>(-1)) {
+        for (size_t i = 0; i < cand.size(); ++i) {
+            if (cand[i] == s.hoverIndex) return static_cast<int>(i);
+        }
+        for (size_t i = 0; i < cand.size(); ++i) {
+            if (cand[i] > s.hoverIndex) return static_cast<int>(i);
+        }
+        return static_cast<int>(cand.size()) - 1;
+    }
+    int best = 0;
+    float bestDist = 1e9f;
+    for (size_t i = 0; i < cand.size(); ++i) {
+        const size_t idx = cand[i];
+        if (idx >= s.geoms.size()) continue;
+        const float d = std::fabs(s.geoms[idx].cx - s.mouseX);
+        if (d < bestDist) {
+            bestDist = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+// 走一格：dir = +1 向右，-1 向左（候选集合首尾相接）。
+// 只改选中下标 —— 物理鼠标不动，选中态由绘制层的白色选中圈表达。
+bool SwipeStep(AppState& s, int dir) {
+    const std::vector<size_t> cand = SwipeCandidates(s);
+    if (cand.size() < 2) return false;
+    const int n = static_cast<int>(cand.size());
+    int pos = -1;
+    for (int i = 0; i < n; ++i) {
+        if (cand[static_cast<size_t>(i)] == s.swipeIndex) {
+            pos = i;
+            break;
+        }
+    }
+    if (pos < 0) pos = SwipeAnchorPos(s, cand);
+    pos = ((pos + dir) % n + n) % n;
+    s.swipeIndex = cand[static_cast<size_t>(pos)];
+    s.needsRedraw = true;
+    return true;
+}
+
+// 落定：手指抬起（滚轮静默到期）→ 打开选中应用的全部窗口。
+// 用 WakeTrayOnlyApp 而不是 ToggleFocusOrLaunch：选择器松手就是「切到这个
+// 应用」，不能带上「再点一次最小化」的点击切换语义。
+void CommitSwipe(AppState& s) {
+    if (!s.swipeActive) return;
+    const size_t idx = s.swipeIndex;
+    s.swipeActive = false;
+    s.swipeIndex = static_cast<size_t>(-1);
+    s.swipeAccum = 0;
+    KillTimer(s.hwnd, kSwipeTimerId);
+    if (idx >= s.items.size() || !SwipeCandidate(s.items[idx])) return;
+
+    // 静默期间光标已被移出 Dock（用户中途放弃/抬手后移开）：不打开任何窗口
+    POINT cp{};
+    GetCursorPos(&cp);
+    if (!s.mouseOverDock && !OnDockPointer(s, cp)) {
+        Logf(L"[滑动切换] 取消：光标已离开 Dock（%ls）",
+             s.items[idx].displayName.c_str());
+        return;
+    }
+
+    Logf(L"[滑动切换] 松手选中：%ls → 打开全部窗口",
+         s.items[idx].displayName.c_str());
+    WakeTrayOnlyApp(s, idx);
+    s.needsRedraw = true;
+    SetFrameCadence(s, true);
+}
+
+// 放弃选取（点击/菜单/全屏让位等其它交互抢先时调用）：不打开任何窗口。
+void CancelSwipe(AppState& s) {
+    if (!s.swipeActive) return;
+    s.swipeActive = false;
+    s.swipeIndex = static_cast<size_t>(-1);
+    s.swipeAccum = 0;
+    KillTimer(s.hwnd, kSwipeTimerId);
+}
+
+// 水平滚轮处理（钩子 kMsgDockSwipe 与窗口 WM_MOUSEHWHEEL 共用）。
+// delta 正负由触控板驱动 + 「自然滚动」设置决定，方向反了就设注册表
+// Dock\SwipeInvert=1（见 s.swipeInvert）。
+void HandleSwipeWheel(AppState& s, int delta) {
+    if (delta == 0) return;
+    // 拖拽重排/左键按住中不抢：那套手势有自己的光标语义
+    if (s.dragPhase != DockDragPhase::None || s.leftBtnDown) return;
+    if (s.fullscreenActive || s.menuOpen) return;
+
+    POINT cp{};
+    GetCursorPos(&cp);
+    // 「鼠标触碰到 Dock 栏」才接管（毛玻璃本体 ∪ 下缘触发条，与悬停同口径）；
+    // 滑动进行中后续事件一律继续处理（光标正被带着走，仍在区内）。
+    const bool onDock = s.swipeActive || s.mouseOverDock ||
+                        s.mouseInside || OnDockPointer(s, cp);
+    if (!onDock) return;
+    // 收起态不接管：图标还在屏幕外，选中项会让光标飞到看不见的位置
+    if (!s.swipeActive && s.collapseOffset > 1.0f) return;
+    if (SwipeCandidates(s).size() < 2) return;
+
+    // 自然滚动下双指右滑给负 delta，取反后「手指往右 = 选中项往右」
+    const int dirSign = s.swipeInvert ? 1 : -1;
+    s.swipeAccum += dirSign * delta;
+    int steps = 0;
+    int sign = 0;
+    while (s.swipeAccum >= kSwipeStepDelta && steps < kSwipeMaxStepsPerEvent) {
+        s.swipeAccum -= kSwipeStepDelta;
+        ++steps;
+        sign = 1;
+    }
+    while (s.swipeAccum <= -kSwipeStepDelta && steps < kSwipeMaxStepsPerEvent) {
+        s.swipeAccum += kSwipeStepDelta;
+        ++steps;
+        sign = -1;
+    }
+    if (steps > 0) {
+        // 跨过多个阈值只按最后方向推进（避免一次事件里来回抵消后跳错方向）
+        for (int i = 0; i < steps; ++i) {
+            if (!SwipeStep(s, sign)) return;
+        }
+        if (!s.swipeActive) {
+            s.swipeActive = true;
+            Logf(L"[滑动切换] 开始：delta=%d 方向=%d 候选=%zu 项",
+                 delta, sign, SwipeCandidates(s).size());
+        }
+        SetFrameCadence(s, true);  // 空闲已停帧：光标移动要一帧刷新悬停/放大
+    } else if (!s.swipeActive) {
+        return;  // 还没走满一格、也没在选取中：无事可做
+    }
+    // 抬手判定：每个被接管的事件都重置一次性定时器（含没走满一格的慢滑），
+    // 静默 kSwipeCommitIdleMs 即落定。
+    KillTimer(s.hwnd, kSwipeTimerId);
+    SetTimer(s.hwnd, kSwipeTimerId,
+             static_cast<UINT>(kSwipeCommitIdleMs), nullptr);
+}
+
 void CloseAllWindowsOf(DockItem& item) {
     int sent = 0;
     for (HWND w : item.windows) {
@@ -8430,6 +8688,7 @@ void UpdateFullscreenState(AppState& s, bool immediate = false) {
                          reinterpret_cast<UINT_PTR>(r.hwnd)),
              r.byGeometry ? 1 : 0, r.byShell ? 1 : 0);
         if (s.dragPhase != DockDragPhase::None) ResetDockDrag(s);
+        CancelSwipe(s);  // 全屏让位：未落定的滑动选取一并取消
         s.mouseOverDock = false;
         s.mouseInside = false;
         s.wasOnDock = false;
@@ -8602,6 +8861,8 @@ bool ReloadDockConfigFromRegistry(AppState& s) {
     const bool serviceGuard =
         ReadRegDword(key, L"ServiceGuardEnabled",
                      s.serviceGuardEnabled ? 1 : 0) != 0;
+    const bool swipeInvert =
+        ReadRegDword(key, L"SwipeInvert", s.swipeInvert ? 1 : 0) != 0;
     RegCloseKey(key);
 
     bool changed = false;
@@ -8650,6 +8911,12 @@ bool ReloadDockConfigFromRegistry(AppState& s) {
     if (serviceGuard != s.serviceGuardEnabled) {
         s.serviceGuardEnabled = serviceGuard;
         Logf(L"[服务守护] 配置被外部改为 %d", s.serviceGuardEnabled ? 1 : 0);
+        changed = true;
+    }
+    if (swipeInvert != s.swipeInvert) {
+        s.swipeInvert = swipeInvert;
+        Logf(L"[滑动切换] 方向反转被外部改为 %d（双指右滑 = %ls）",
+             s.swipeInvert ? 1 : 0, s.swipeInvert ? L"选中项向左" : L"选中项向右");
         changed = true;
     }
     return changed;
@@ -8782,8 +9049,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetFrameCadence(*s, true);  // 空闲已停帧：离开也需要一帧完成擦除
             return 0;
 
+        // 触控板双指左右滑动（水平滚轮）。正常路径由低层钩子拦截后投递
+        // kMsgDockSwipe（钩子在时会先把原消息吞掉，这里不会重复收到）；
+        // 钩子安装失败/未介入时可走到这里，两条路径共用同一套选取逻辑。
+        case WM_MOUSEHWHEEL: {
+            const int delta = static_cast<int>(static_cast<short>(HIWORD(wParam)));
+            HandleSwipeWheel(*s, delta);
+            return 0;
+        }
+
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (s->swipeActive) CancelSwipe(*s);  // 点击抢先：滑动选取让位
             s->leftBtnDown = true;  // 回退路径：窗口消息记录的按住态
             const int idx = HitIndexAt(*s, static_cast<float>(pt.x),
                                            static_cast<float>(pt.y));
@@ -8810,6 +9087,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MBUTTONUP: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (s->swipeActive) CancelSwipe(*s);  // 中键关闭抢先
             const int idx = HitIndexAt(*s, static_cast<float>(pt.x),
                                            static_cast<float>(pt.y));
             if (idx >= 0) {
@@ -8824,6 +9102,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // 左键松手不会被投递 —— 打开菜单前先取消未完成的拖拽，防止
             // 拖拽态永久悬挂（后续固定区点击全部被当作按压预备）。
             if (s->dragPhase != DockDragPhase::None) ResetDockDrag(*s);
+            if (s->swipeActive) CancelSwipe(*s);  // 右键菜单抢先
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const int idx = HitIndexAt(*s, static_cast<float>(pt.x),
                                            static_cast<float>(pt.y));
@@ -8926,11 +9205,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        // 触控板双指左右滑动（低层钩子拦截的水平滚轮）：wParam = 带符号 delta，
+        // 选取/移动光标/打开窗口都在 UI 线程执行（钩子只采集，与点击同一原则）。
+        case kMsgDockSwipe: {
+            HandleSwipeWheel(*s, static_cast<int>(static_cast<short>(wParam)));
+            return 0;
+        }
+
         // WH_MOUSE_LL 钩子只采集点击，真正的窗口/输入管理动作在 UI 线程执行。
         // 这样避免 AttachThreadInput / SetForegroundWindow / ShowWindow 等调用
         // 发生在低层鼠标钩子回调里，杜绝资源管理器（explorer shell）失去
         // 鼠标响应、只能 Ctrl+Alt+Del 恢复的卡死。
         case kMsgHookClick: {
+            // 任何点击都优先于滑动选取：先收掉未落定的选取，避免「点了图标
+            // 之后 260ms 又替用户打开另一个应用」的双重动作。
+            if (s->swipeActive) CancelSwipe(*s);
             if (wParam == kHookClickDockLeft ||
                 wParam == kHookClickDockMiddle) {
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -9117,6 +9406,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // 悬停名称提示到期：踢一帧完成绘制
                 KillTimer(hwnd, kTooltipTimerId);
                 SetFrameCadence(*s, true);
+            } else if (wParam == kSwipeTimerId) {
+                // 滑动事件静默到期 = 双指已松开：落定选中项并打开其窗口
+                KillTimer(hwnd, kSwipeTimerId);
+                CommitSwipe(*s);
             }
             return 0;
 
@@ -9277,6 +9570,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, kSuspendTimerId);
             KillTimer(hwnd, kResidualTimerId);
             KillTimer(hwnd, kResidualStartupTimerId);
+            KillTimer(hwnd, kSwipeTimerId);  // 滑动切换：未落定的选取不再落定
             StopResidualWorker();
             // 退出前恢复所有自己挂起的进程。
             g_suspender.ResumeAll();
