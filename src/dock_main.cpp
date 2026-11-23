@@ -7626,6 +7626,61 @@ void WakeTrayOnlyApp(AppState& s, size_t idx) {
     }
 }
 
+// 用 Dock 已经在维护的 item.windows 直接打开应用全部窗口：恢复最小化/隐藏的
+// 主窗口，再把整组带到最前。**不重新枚举进程/线程窗口**。
+//
+// 为什么单拎出来：WakeTrayOnlyApp 会对每个 pid 建 TH32CS_SNAPTHREAD 快照并
+// 遍历其全部线程窗口，Chromium 系（Edge 十几个进程、上千个线程）实测要
+// 700ms+；而这里只做几次 IsWindow/ShowWindow，个位数毫秒。滑动切换的每一次
+// 落定都走这条快路径，与"点图标"同速。
+//
+// 返回 false = item.windows 里没有"主窗口形态"的窗口（全隐藏/纯托盘/只剩辅助
+// 小窗），调用方再交给 WakeTrayOnlyApp 做隐藏窗口枚举/托盘触发/启动兜底。
+bool OpenKnownWindowsOfItem(AppState& s, size_t idx) {
+    if (idx >= s.items.size()) return false;
+    DockItem& item = s.items[idx];
+    std::vector<HWND> mains;
+    for (HWND w : item.windows) {
+        if (IsWindow(w) && IsMainShapeWindow(w)) mains.push_back(w);
+    }
+    if (mains.empty()) return false;
+
+    int restored = 0;
+    for (HWND w : mains) {
+        if (!IsWindow(w) || IsCloaked(w)) continue;
+        if (IsIconic(w)) {
+            DWORD_PTR dummy = 0;
+            SendMessageTimeoutW(w, WM_SYSCOMMAND, SC_RESTORE, 0,
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &dummy);
+            ++restored;
+        } else if (!IsWindowVisible(w)) {
+            ShowWindow(w, SW_SHOW);
+            ++restored;
+        }
+    }
+
+    // 把该应用的全部主窗口整组带到最前（内部先激活 target，再把其余主窗插到
+    // target 下方）。只 SetForegroundWindow 的话同进程的其它主窗 Z 序不动 ——
+    // 钉钉会出现“一个窗口在 Edge 之上、另一个还在 Edge 之下”。
+    HWND target = PickMainWindow(mains);
+    if (!target) {
+        for (HWND w : mains) {
+            if (IsWindow(w) && IsWindowVisible(w) && !IsIconic(w)) {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (!target && !mains.empty()) target = mains.front();
+    if (target) {
+        BringAppWindowGroupToFront(mains, target);
+        NotifyTopBarFocus(target);
+    }
+    Logf(L"打开全部窗口：%ls（共 %zu 个，恢复 %d 个）", item.displayName.c_str(),
+         mains.size(), restored);
+    return true;
+}
+
 void ToggleFocusOrLaunch(AppState& s, size_t idx, bool iconClick) {
     SetFrameCadence(s, true);  // 空闲已停帧：点击反馈（圆点/悬停态）需要帧
     if (idx >= s.items.size()) return;
@@ -7699,50 +7754,10 @@ void ToggleFocusOrLaunch(AppState& s, size_t idx, bool iconClick) {
     // 影子窗口风险）不在集合内；完全没有可操作窗口时仍交给
     // WakeTrayOnlyApp 做托盘触发/启动兜底。
 
-    // 优先使用 Dock 已收集的顶层窗口（item.windows 已包含 UWP 的
-    // ApplicationFrameWindow 等真实应用窗口，不能只靠按 exe 枚举线程窗口）。
-    // 这里一次性恢复全部“主窗口形态”的窗口，而不是只唤起一个。
-    std::vector<HWND> mains;
-    for (HWND w : item.windows) {
-        if (IsWindow(w) && IsMainShapeWindow(w)) mains.push_back(w);
-    }
-
-    if (!mains.empty()) {
-        int restored = 0;
-        for (HWND w : mains) {
-            if (!IsWindow(w) || IsCloaked(w)) continue;
-            if (IsIconic(w)) {
-                DWORD_PTR dummy = 0;
-                SendMessageTimeoutW(w, WM_SYSCOMMAND, SC_RESTORE, 0,
-                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500,
-                                    &dummy);
-                ++restored;
-            } else if (!IsWindowVisible(w)) {
-                ShowWindow(w, SW_SHOW);
-                ++restored;
-            }
-        }
-
-        // 把该应用的全部主窗口整组带到最前（内部先激活 target，再把其余
-        // 主窗插到 target 下方）。只 SetForegroundWindow 的话同进程的其它
-        // 主窗 Z 序不动 —— 钉钉会出现“一个窗口在 Edge 之上、另一个还在
-        // Edge 之下”。
-        HWND target = PickMainWindow(mains);
-        if (!target) {
-            for (HWND w : mains) {
-                if (IsWindow(w) && IsWindowVisible(w) && !IsIconic(w)) {
-                    target = w;
-                    break;
-                }
-            }
-        }
-        if (!target && !mains.empty()) target = mains.front();
-        if (target) {
-            BringAppWindowGroupToFront(mains, target);
-            NotifyTopBarFocus(target);
-        }
-        Logf(L"打开全部窗口：%ls（共 %zu 个，恢复 %d 个）",
-             item.displayName.c_str(), mains.size(), restored);
+    // 优先用 Dock 已收集的顶层窗口（item.windows 已包含 UWP 的
+    // ApplicationFrameWindow 等真实应用窗口），一次性恢复全部“主窗口形态”
+    // 的窗口并整组带到最前；没有再交给 WakeTrayOnlyApp 兜底。
+    if (OpenKnownWindowsOfItem(s, idx)) {
         s.needsRedraw = true;
         return;
     }
@@ -7864,7 +7879,21 @@ void CommitSwipe(AppState& s) {
 
     Logf(L"[滑动切换] 松手选中：%ls → 打开全部窗口",
          s.items[idx].displayName.c_str());
-    WakeTrayOnlyApp(s, idx);
+    // 快路径优先：只用 Dock 已收集的 item.windows（个位数毫秒）；Edge 这类
+    // 多进程应用在 WakeTrayOnlyApp 的线程窗口枚举里要 700ms+，用户观感就是
+    // "切 Edge 明显比点图标慢"。只有没有主窗口形态时才回到那条慢路径。
+    const ULONGLONG t0 = GetTickCount64();
+    if (EnsureAppResumedForInteraction(s, s.items[idx].key)) {
+        if (!OpenKnownWindowsOfItem(s, idx)) {
+            WakeTrayOnlyApp(s, idx);
+        }
+        Logf(L"[滑动切换] 切换耗时 %llums（%ls）",
+             static_cast<unsigned long long>(GetTickCount64() - t0),
+             s.items[idx].displayName.c_str());
+    } else {
+        Logf(L"[滑动切换] 取消：%ls 仍处于挂起状态且恢复失败",
+             s.items[idx].displayName.c_str());
+    }
     s.needsRedraw = true;
     SetFrameCadence(s, true);
 }
