@@ -103,13 +103,16 @@ Dock 线程上另有**常驻阻塞/事件**源，不算轮询：
 | 1 `kTabRefreshTimerId` | 200 ms | 否（新建窗口/抢焦点待定态，≤10 s） | 同上 + `ForceForegroundWindow` 重试 | 瞬间 ~1.5% 单核 |
 | 2 `kTargetRetryTimerId` | 150 ms×5 | 否 | `UpdateTarget` + 整窗重绘 | 瞬态 |
 | 3 `kTabRefreshDebounceTimerId` | 100 ms 一次性 | 否 | 事件抖动合并后一次刷新 | 瞬态 |
-| 6 `kAudioRefreshTimerId` | 800 ms | 否（应用音量面板展开期间） | 重枚举默认播放设备的音频会话（`IAudioSessionEnumerator`；每会话 `GetState`/`GetProcessId`/`QueryFullProcessImageNameW`/`GetMasterVolume`/`GetMute`），按 exe 归并成"正在出声的应用"；列表或音量有变化才重绘。拖动某行滑条期间整拍跳过 | 约 0.3~1 ms/次，瞬态（面板关闭即停，零轮询） |
+| 6 `kAudioRefreshTimerId` | 800 ms | 否（应用音量面板展开期间） | 重枚举默认播放设备的音频会话（`IAudioSessionEnumerator`；每会话 `GetState`/`GetProcessId`/`QueryFullProcessImageNameW`/`GetMasterVolume`/`GetMute`），按 exe 归并成"正在出声的应用"；再把后台媒体线程的 SMTC 快照并进来（按 AUMID/exe 名匹配，能对上共用一行，对不上单独一行）。列表/音量/标题/播放态有变化才重绘。拖动某行滑条期间整拍跳过 | 约 0.3~1 ms/次，瞬态（面板关闭即停，零轮询） |
 | 7 `kChromeSyncGraceTimerId` | 4000 ms 一次性 | 否 | 断线后回落窗口枚举 | 瞬态 |
 | 8 `kQuickSettingsAlignTimerId` | 20 ms→250 ms | 否（快速设置面板打开） | `GetWindowRect`×2 + `CreateRectRgn`/`GetWindowRgn`/`GetRgnBox`，必要时 `SetWindowPos` | 10~25 µs/次，瞬态 |
+| 9 媒体线程 `MediaSessionWorker` | 700 ms | 否（应用音量面板展开期间；收起后 `WaitForMultipleObjects(INFINITE)` 睡死） | SMTC：`GetSessions` + 每会话 `GetPlaybackInfo`（状态/控件可用性）+ `TryGetMediaPropertiesAsync`（标题/歌手）；执行面板排队的 上一个/播放暂停/下一个。快照变化才 `PostMessage` 给顶栏 | 每拍约 1~4 ms（跨进程 WinRT 调用，随播放器数量增加）；面板收起后 0 唤醒 |
 
 顶栏还有一个**常驻线程**：Chrome 同步 WebSocket 服务（`ChromeSyncServerThread`）。
 没有扩展连进来时用 `select(...,{0,500000})` **每 500 ms 醒一次**（实测 118 次/60 s，
 8.8 ms/60 s）；连上后改成 15 s 收超时 + 心跳 ping。
+媒体线程 `MediaSessionWorker` 不是常驻：首次展开面板才创建，面板收起后睡在事件上
+（0 唤醒），进程退出时随顶栏窗口销毁一起停。
 
 ## 5. 启动台 / 日历 / 时钟 / 宿主
 

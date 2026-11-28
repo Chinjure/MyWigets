@@ -58,6 +58,13 @@
 //      面板展开期间以 800ms 短间隔刷新列表（新应用开始出声自动出现、停止出声
 //      自动消失），关闭即停（零轮询）。不再跟随"当前聚焦窗口"——一台机器上
 //      同时出声的应用可以有很多个，逐个调才是音量合成器的语义。
+//  10. 同一面板里给每个有媒体会话（SMTC）的应用加 上一个 / 播放暂停 / 下一个：
+//      Windows 的 SMTC 会话与 Core Audio 会话是两套独立数据，后台媒体线程按
+//      AUMID/进程名把两者并成一行（能对上就共用一行：图标 + 名称 + 播放标题 +
+//      三个按钮 + 音量滑条；对不上就单独一行，只有媒体控件没有滑条）。
+//      暂停中的媒体应用没有活动音频会话，也必须留在列表里——否则暂停后这一行
+//      就消失，再也没法点播放恢复。媒体线程只在面板展开期间存活（700ms 一拍），
+//      收起即停，零常驻。
 
 #ifndef UNICODE
 #define UNICODE
@@ -67,6 +74,12 @@
 #endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
+#endif
+
+// C++/WinRT 仍带 experimental/coroutine 兼容层；新版 MSVC STL 默认把它当错误。
+// 本文件只用 .get() 同步等待，不用协程，静默掉这条弃用告警即可。
+#ifndef _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 #endif
 
 // WinSock2 必须先于 windows.h 引入；本文件用 WIN32_LEAN_AND_MEAN 排除
@@ -89,6 +102,12 @@
 #include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
+
+// 系统媒体传输控件（SMTC）：读取每个应用的媒体会话，投递 上一个/播放暂停/下一个。
+// 与 Core Audio 是两套独立数据：前者由播放器注册，后者由音频引擎按进程汇总。
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.Control.h>
 
 #include <algorithm>
 #include <atomic>
@@ -122,6 +141,7 @@
 #pragma comment(lib, "dwmapi.lib")  // DwmGetWindowAttribute：可见边框换算
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "dwmapi.lib")  // 目标窗口 cloaked（被系统隐藏）判定
+#pragma comment(lib, "windowsapp.lib")  // WinRT：SMTC 媒体会话（播放/暂停/跳转）
 
 using namespace Gdiplus;
 using Microsoft::WRL::ComPtr;
@@ -171,16 +191,22 @@ constexpr float kTabDragSwapRatio = 0.2f;
 // 方向一反就回，不需要再往回拖 80% 的距离。注意这是"覆盖比例"，不是拖动距离。
 constexpr float kTabDragReturnRatio = 0.8f;
 
-// 左上角音量按钮与展开的「应用音量」面板
+// 左上角音量按钮与展开的「音量与播放」面板
 constexpr int kVolumeButtonW = 46;      // 音量按钮宽度（与窗口控制按钮一致，便于点击）
 constexpr int kVolumePanelW = 380;      // 展开的面板宽度（96 DPI 基准）
-constexpr int kVolumeHeaderH = 30;      // 面板标题栏高度（"应用音量" + 应用数）
-constexpr int kVolumeRowH = 40;         // 每个应用行的高度
+constexpr int kVolumeHeaderH = 30;      // 面板标题栏高度（"音量与播放" + 应用数）
+constexpr int kVolumeRowH = 64;         // 每个应用行的高度（上行文字/按钮 + 下行滑条）
 constexpr int kVolumePanelPad = 12;     // 面板左右内边距
 constexpr int kVolumeMaxRows = 10;      // 最多同时显示的应用行数（更多时滚轮滚动）
 constexpr int kVolumeEmptyH = 46;       // 没有应用在播放声音时的占位行高
 constexpr int kVolumeIconSize = 24;     // 应用图标边长
 constexpr int kVolumePanelMargin = 2;   // 按键/面板贴合左上角的小边距
+// 行内媒体按钮（上一个 / 播放暂停 / 下一个）：正方形，96 DPI 基准
+constexpr int kMediaButtonSize = 26;
+constexpr int kMediaButtonGap = 2;
+// 后台媒体线程的结果就绪：通知顶栏重画面板
+constexpr UINT kMediaSnapshotMsg = WM_APP + 30;
+
 // 面板展开期间刷新应用列表：新应用开始出声自动出现、停止出声自动消失。
 // 仅在面板展开期间以 800ms 短间隔轮询，面板关闭即停（零轮询）；
 // 拖动某行滑条期间跳过刷新，避免把用户正在调的值顶回去。
@@ -323,6 +349,9 @@ enum AudioRowPart {
     kAudioPartNone = 0,
     kAudioPartMute = 1,    // 行首应用图标：切换该应用静音
     kAudioPartSlider = 2,  // 行尾音量滑条：拖动/点击调节该应用音量
+    kAudioPartPrevious = 3,  // 媒体：上一个
+    kAudioPartPlayPause = 4, // 媒体：播放 / 暂停
+    kAudioPartNext = 5,      // 媒体：下一个
 };
 
 struct TabInfo {
@@ -345,7 +374,7 @@ struct AudioSessionRef {
     bool active = false;   // AudioSessionStateActive：当前确实在出声
 };
 
-// 「应用音量」面板里的一行 = 一个正在播放声音的应用（按进程 exe 归并）
+// 「应用音量」面板里的一行 = 一个应用（按进程 exe 归并；纯媒体应用单独一行）
 struct AudioAppEntry {
     std::wstring key;      // 分组键：exe 全路径小写；系统声音为 ":system"
     std::wstring exePath;  // 原始 exe 路径（取图标 / 显示名；系统声音为空）
@@ -354,6 +383,386 @@ struct AudioAppEntry {
     std::vector<AudioSessionRef> sessions;  // 该应用的全部会话（含暂时无声的）
     float volume = 1.0f;   // 组内各会话音量的平均值（滑条位置）
     bool muted = false;    // 组内会话是否全部静音
+    bool active = false;   // 组内至少一个会话正在出声（否则只是媒体行保留的壳）
+
+    // ---- 媒体会话（SMTC）：hasMedia 为 true 时下面字段有效 ----
+    // 一个应用常常同时有音频会话和媒体会话（Chrome 播放视频），要并成一行：
+    // 同一行既调音量、又控制播放。只有媒体会话、没有音频会话的应用（已暂停 /
+    // 只在后台排队）也保留一行，但不画滑条（mediaOnly）。
+    bool hasMedia = false;
+    bool mediaOnly = false;   // 没有音频会话：不显示音量滑条，只显示媒体控件
+    std::wstring mediaId;     // MediaSessionWorker 里的会话 id
+    std::wstring mediaTitle;  // 正在播放的标题（播放器上报，可能为空）
+    bool mediaPlaying = false;
+    bool mediaCanPrevious = false;
+    bool mediaCanPlayPause = false;
+    bool mediaCanNext = false;
+};
+
+// ---- 系统媒体会话（SMTC）：后台线程与 UI 线程之间的快照 ----
+// 只在展开面板期间采集。所有 WinRT 调用都在独立 MTA 线程上做，UI 线程
+// 只拿字符串/布尔值，绝不 .get() 等跨进程异步结果。
+struct MediaSessionSnapshot {
+    std::wstring id;      // "<AUMID>#<同 AUMID 序号>"，同一次展开内稳定
+    std::wstring aumid;
+    std::wstring title;
+    std::wstring artist;
+    bool playing = false;
+    bool canPrevious = false;
+    bool canPlayPause = false;
+    bool canNext = false;
+};
+
+enum MediaCommandKind {
+    kMediaCommandTogglePlayPause = 0,
+    kMediaCommandPrevious = 1,
+    kMediaCommandNext = 2,
+};
+
+struct MediaCommand {
+    std::wstring id;
+    int kind = kMediaCommandTogglePlayPause;
+};
+
+bool SameMediaSnapshots(const std::vector<MediaSessionSnapshot>& a,
+                        const std::vector<MediaSessionSnapshot>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id || a[i].aumid != b[i].aumid ||
+            a[i].title != b[i].title || a[i].artist != b[i].artist ||
+            a[i].playing != b[i].playing ||
+            a[i].canPrevious != b[i].canPrevious ||
+            a[i].canPlayPause != b[i].canPlayPause ||
+            a[i].canNext != b[i].canNext) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// SMTC 的查询/控制全部放在独立 MTA 线程：RequestAsync / TryGetMediaPropertiesAsync
+// 是跨进程异步调用，绝不能在绘制线程上 get() 等待（播放器卡住会拖死整个顶栏）。
+// 面板展开期间 700ms 一拍；收起后线程睡在事件上（零轮询、零 CPU）。
+class MediaSessionWorker {
+public:
+    ~MediaSessionWorker() { Stop(); }
+
+    void Start(HWND notify) {
+        if (thread_) {
+            SetEnabled(true);
+            return;
+        }
+        notify_ = notify;
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!stop_ || !wake_) {
+            if (stop_) { CloseHandle(stop_); stop_ = nullptr; }
+            if (wake_) { CloseHandle(wake_); wake_ = nullptr; }
+            return;
+        }
+        enabled_.store(true);
+        thread_ = CreateThread(nullptr, 0, &MediaSessionWorker::ThreadEntry,
+                               this, 0, nullptr);
+        if (!thread_) {
+            CloseHandle(stop_);
+            stop_ = nullptr;
+            CloseHandle(wake_);
+            wake_ = nullptr;
+        }
+    }
+
+    void Stop() {
+        if (!thread_) {
+            return;
+        }
+        enabled_.store(false);
+        SetEvent(stop_);
+        SetEvent(wake_);
+        const DWORD wait = WaitForSingleObject(thread_, 1500);
+        if (wait != WAIT_TIMEOUT) {
+            CloseHandle(thread_);
+            thread_ = nullptr;
+            if (wake_) { CloseHandle(wake_); wake_ = nullptr; }
+            if (stop_) { CloseHandle(stop_); stop_ = nullptr; }
+            notify_ = nullptr;
+        } else {
+            // 某个播放器的 RPC 卡死：放弃等待，不 Close 线程仍在使用的句柄。
+            // 线程只 PostMessage，不会触碰已销毁的窗口；随进程退出回收。
+            thread_ = nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        snapshots_.clear();
+        commands_.clear();
+        ++version_;
+    }
+
+    void SetEnabled(bool on) {
+        enabled_.store(on);
+        // 收起/展开都换代：线程里的 published 必须作废，否则重新展开后
+        // 快照与 published 相同就不会 PostMessage，UI 永远拿不回媒体行
+        resetGeneration_.fetch_add(1);
+        if (!on) {
+            std::lock_guard<std::mutex> lock(mu_);
+            snapshots_.clear();
+            commands_.clear();
+            ++version_;
+        }
+        if (wake_) {
+            SetEvent(wake_);
+        }
+    }
+
+    void Enqueue(const std::wstring& id, int kind) {
+        if (!thread_ || !enabled_.load()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            commands_.push_back(MediaCommand{id, kind});
+        }
+        SetEvent(wake_);
+    }
+
+    void Snapshot(std::vector<MediaSessionSnapshot>& out,
+                  unsigned long long& version) {
+        std::lock_guard<std::mutex> lock(mu_);
+        out = snapshots_;
+        version = version_;
+    }
+
+private:
+    // 播放/暂停命令的乐观状态（仅后台线程访问）：id → 期望状态 + 过期时刻
+    struct PendingMediaToggle {
+        bool desired = false;
+        ULONGLONG until = 0;
+    };
+
+    static DWORD WINAPI ThreadEntry(LPVOID param) {
+        // WinRT 的异常不能穿出线程入口：未捕获会直接终止整个进程
+        try {
+            static_cast<MediaSessionWorker*>(param)->Run();
+        } catch (...) {
+        }
+        return 0;
+    }
+
+    void Run() {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        namespace wmc = winrt::Windows::Media::Control;
+        using wmc::GlobalSystemMediaTransportControlsSession;
+        using wmc::GlobalSystemMediaTransportControlsSessionManager;
+        using wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+
+        GlobalSystemMediaTransportControlsSessionManager manager{nullptr};
+        ULONGLONG lastManagerTry = 0;
+        std::vector<MediaSessionSnapshot> published;
+        uint64_t resetGeneration = resetGeneration_.load();
+
+        for (;;) {
+            HANDLE waits[2] = {wake_, stop_};
+            const DWORD wait =
+                WaitForMultipleObjects(2, waits, FALSE,
+                                       enabled_.load() ? 700u : INFINITE);
+            if (wait == WAIT_OBJECT_0 + 1) {
+                break;
+            }
+            if (!enabled_.load()) {
+                continue;  // 收起面板后的唤醒：不采集，继续睡
+            }
+            const uint64_t generation = resetGeneration_.load();
+            if (generation != resetGeneration) {
+                resetGeneration = generation;
+                published.clear();  // 重新展开：强制把当前快照发回 UI
+                pendingToggles_.clear();
+            }
+
+            std::vector<MediaCommand> commands;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                commands.swap(commands_);
+            }
+
+            if (!manager) {
+                const ULONGLONG now = GetTickCount64();
+                if (now - lastManagerTry < 2000) {
+                    continue;  // 系统媒体服务还没就绪：2s 后再试
+                }
+                lastManagerTry = now;
+                try {
+                    manager = GlobalSystemMediaTransportControlsSessionManager::
+                                  RequestAsync()
+                                      .get();
+                } catch (...) {
+                    manager = nullptr;
+                }
+                if (!manager) {
+                    continue;
+                }
+            }
+
+            // 每拍重新枚举：应用退出/新播放器出现都能自然跟上
+            std::vector<std::pair<std::wstring, GlobalSystemMediaTransportControlsSession>>
+                live;
+            try {
+                auto sessions = manager.GetSessions();
+                const uint32_t count = sessions.Size();
+                std::unordered_map<std::wstring, int> perAumid;
+                for (uint32_t i = 0; i < count; ++i) {
+                    GlobalSystemMediaTransportControlsSession session{nullptr};
+                    try {
+                        session = sessions.GetAt(i);
+                    } catch (...) {
+                        continue;
+                    }
+                    std::wstring aumid;
+                    try {
+                        aumid = session.SourceAppUserModelId().c_str();
+                    } catch (...) {
+                    }
+                    if (aumid.empty()) {
+                        aumid = L":unknown";
+                    }
+                    const std::wstring id =
+                        aumid + L"#" + std::to_wstring(perAumid[aumid]++);
+                    live.emplace_back(id, session);
+                }
+            } catch (...) {
+                manager = nullptr;  // 服务重启：下一拍重新取 manager
+                continue;
+            }
+
+            // 先执行排队命令（用户在面板上点的按钮）
+            for (const MediaCommand& command : commands) {
+                for (auto& item : live) {
+                    if (item.first != command.id) {
+                        continue;
+                    }
+                    try {
+                        bool ok = false;
+                        if (command.kind == kMediaCommandPrevious) {
+                            ok = item.second.TrySkipPreviousAsync().get();
+                        } else if (command.kind == kMediaCommandNext) {
+                            ok = item.second.TrySkipNextAsync().get();
+                        } else {
+                            bool before = false;
+                            try {
+                                before = item.second.GetPlaybackInfo().PlaybackStatus() ==
+                                         GlobalSystemMediaTransportControlsSessionPlaybackStatus::
+                                             Playing;
+                            } catch (...) {
+                            }
+                            ok = item.second.TryTogglePlayPauseAsync().get();
+                            if (ok) {
+                                // 系统状态传播有延迟（实测命令返回后仍报旧状态）：
+                                // 1.5s 内先按用户点击的意图显示，避免按下暂停又弹回
+                                pendingToggles_[item.first] =
+                                    PendingMediaToggle{!before,
+                                                       GetTickCount64() + 1500};
+                            }
+                        }
+                        (void)ok;
+                    } catch (...) {
+                    }
+                    break;
+                }
+            }
+
+            // 组装快照。同一 AUMID 只留一条（正在播放的优先）：系统面板
+            // 也只为每个应用显示一个媒体会话。
+            std::vector<MediaSessionSnapshot> next;
+            next.reserve(live.size());
+            std::unordered_map<std::wstring, size_t> byAumid;
+            for (auto& item : live) {
+                MediaSessionSnapshot snap;
+                snap.id = item.first;
+                try {
+                    snap.aumid = item.second.SourceAppUserModelId().c_str();
+                } catch (...) {
+                }
+                if (snap.aumid.empty()) {
+                    snap.aumid = L":unknown";
+                }
+                try {
+                    const auto info = item.second.GetPlaybackInfo();
+                    const auto status = info.PlaybackStatus();
+                    if (status ==
+                        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
+                        continue;  // 播放器已结束这个媒体会话，不保留死行
+                    }
+                    snap.playing =
+                        status ==
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing ||
+                        status ==
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing;
+                    // 刚点过播放/暂停：系统仍报旧状态时按点击意图显示，到点或
+                    // 状态真正翻转后再以系统为准
+                    auto pending = pendingToggles_.find(snap.id);
+                    if (pending != pendingToggles_.end()) {
+                        if (snap.playing == pending->second.desired ||
+                            GetTickCount64() > pending->second.until) {
+                            pendingToggles_.erase(pending);
+                        } else {
+                            snap.playing = pending->second.desired;
+                        }
+                    }
+                    const auto controls = info.Controls();
+                    snap.canPrevious = controls.IsPreviousEnabled();
+                    snap.canNext = controls.IsNextEnabled();
+                    snap.canPlayPause =
+                        controls.IsPlayPauseToggleEnabled() ||
+                        (snap.playing ? controls.IsPauseEnabled()
+                                      : controls.IsPlayEnabled());
+                } catch (...) {
+                    continue;  // 会话在这一拍失效（应用刚退出）
+                }
+                try {
+                    const auto props = item.second.TryGetMediaPropertiesAsync().get();
+                    if (props) {
+                        snap.title = props.Title().c_str();
+                        snap.artist = props.Artist().c_str();
+                    }
+                } catch (...) {
+                }
+
+                auto it = byAumid.find(snap.aumid);
+                if (it == byAumid.end()) {
+                    byAumid.emplace(snap.aumid, next.size());
+                    next.push_back(std::move(snap));
+                } else if (snap.playing && !next[it->second].playing) {
+                    next[it->second] = std::move(snap);
+                }
+            }
+
+            if (!SameMediaSnapshots(next, published)) {
+                published = next;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    snapshots_ = next;
+                    ++version_;
+                }
+                if (notify_) {
+                    PostMessageW(notify_, kMediaSnapshotMsg, 0, 0);
+                }
+            }
+        }
+
+        manager = nullptr;
+        winrt::uninit_apartment();
+    }
+
+    HWND notify_ = nullptr;
+    HANDLE thread_ = nullptr;
+    HANDLE wake_ = nullptr;
+    HANDLE stop_ = nullptr;
+    std::atomic<bool> enabled_{false};
+    std::atomic<uint64_t> resetGeneration_{0};
+    std::mutex mu_;
+    std::vector<MediaSessionSnapshot> snapshots_;
+    std::vector<MediaCommand> commands_;
+    unsigned long long version_ = 0;
+    std::unordered_map<std::wstring, PendingMediaToggle> pendingToggles_;
 };
 
 // 应用音量面板的几何（全部为设备像素）
@@ -374,6 +783,19 @@ struct AudioPanelHit {
     int row = -1;                 // audioApps 下标（-1 = 未命中行）
     int part = kAudioPartNone;    // kAudioPart*
 };
+
+// 一行内部各列的矩形（图标 / 名称 / 标题 / 三个媒体按钮 / 滑条 / 百分比）
+struct AudioRowRects {
+    RectF icon;
+    RectF name;
+    RectF title;
+    RectF previous;
+    RectF playPause;
+    RectF next;
+    RectF slider;
+    RectF pct;
+};
+
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -498,10 +920,14 @@ struct AppState {
     int volumeHoverRow = -1;             // 悬停的行（audioApps 下标）
     int volumeHoverPart = kAudioPartNone;  // 悬停部位（AudioRowPart）
     int volumeScroll = 0;                // 列表滚动偏移（行）
-    std::vector<AudioAppEntry> audioApps;  // 当前正在播放声音的应用（按名排序）
+    std::vector<AudioAppEntry> audioApps;  // 当前正在播放声音/媒体的应用（按名排序）
     // 应用图标缓存（key = AudioAppEntry::key）：nullptr 表示提取失败，
     // 同样缓存，避免每次重绘都去问 Shell
     std::unordered_map<std::wstring, Gdiplus::Bitmap*> audioIcons;
+    // 后台媒体线程（SMTC）：面板展开时采集媒体会话，收起后睡在事件上
+    MediaSessionWorker mediaWorker;
+    // 纯媒体应用（没有音频会话）的 AUMID → 进程 exe 路径缓存；空串 = 找不到
+    std::unordered_map<std::wstring, std::wstring> mediaAppPaths;
 
     // 独立的音量面板窗口（顶栏保持 40px 高度，避免窗口矩形变化干扰其他组件/窗口）
     HWND volumePanelHwnd = nullptr;
@@ -2660,9 +3086,12 @@ bool EnumerateAudioApps(std::vector<AudioAppEntry>& apps) {
         apps[it->second].sessions.push_back(std::move(ref));
     }
 
-    // 只留"当前正在播放声音"的应用，并汇总音量 / 静音状态与显示名
-    std::vector<AudioAppEntry> playing;
-    playing.reserve(apps.size());
+    // 汇总每个应用的音量 / 静音 / 显示名。这里先保留"有会话但暂时没出声"
+    // 的应用（如刚暂停的播放器）：等合并完媒体会话再决定去留 —— 暂停的
+    // Chrome/Spotify 仍有媒体行，滑条要能继续调；没有媒体会话的纯静默应用
+    // 在 RefreshAudioApps 里删掉。
+    std::vector<AudioAppEntry> kept;
+    kept.reserve(apps.size());
     for (AudioAppEntry& entry : apps) {
         bool active = false;
         for (const AudioSessionRef& session : entry.sessions) {
@@ -2671,9 +3100,7 @@ bool EnumerateAudioApps(std::vector<AudioAppEntry>& apps) {
                 break;
             }
         }
-        if (!active) {
-            continue;
-        }
+        entry.active = active;
 
         float sum = 0.0f;
         int counted = 0;
@@ -2705,23 +3132,205 @@ bool EnumerateAudioApps(std::vector<AudioAppEntry>& apps) {
             swprintf_s(pidName, L"应用 (PID %lu)", entry.pid);
             entry.name = pidName;
         }
-        playing.push_back(std::move(entry));
+        kept.push_back(std::move(entry));
     }
 
-    std::sort(playing.begin(), playing.end(),
+    std::sort(kept.begin(), kept.end(),
               [](const AudioAppEntry& a, const AudioAppEntry& b) {
                   return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0;
               });
-    apps = std::move(playing);
+    apps = std::move(kept);
     return true;
 }
 
-// 重新枚举应用列表：返回 true = 内容有变化（行数/应用/音量/静音），需要重绘。
+// AUMID 与进程 exe 的匹配：SMTC 只给 AUMID（如 "Chrome"、
+// "SpotifyAB.SpotifyMusic_zp...!Spotify"），Core Audio 只给 exe 路径
+// （chrome.exe / Spotify.exe）。按"exe 基名出现在 AUMID 里"打分，
+// 再加几个 AUMID 与进程名确实对不上的 Windows 播放器别名。
+int AumidMatchScore(const std::wstring& aumidLower, const std::wstring& stemLower,
+                    const std::wstring& nameLower) {
+    const auto has = [](const std::wstring& hay, const std::wstring& needle) {
+        return needle.size() >= 3 && hay.find(needle) != std::wstring::npos;
+    };
+    int score = 0;
+    if (has(aumidLower, stemLower)) {
+        score = 100 + static_cast<int>(stemLower.size());
+    }
+    if (has(aumidLower, nameLower)) {
+        score = (std::max)(score, 120 + static_cast<int>(nameLower.size()));
+    }
+    // AUMID 末段（"!" 之后，再取 "." 之后）反向出现在 exe 基名/显示名里
+    std::wstring tail = aumidLower;
+    const size_t bang = tail.find_last_of(L'!');
+    if (bang != std::wstring::npos) {
+        tail = tail.substr(bang + 1);
+    }
+    const size_t dot = tail.find_last_of(L'.');
+    if (dot != std::wstring::npos) {
+        tail = tail.substr(dot + 1);
+    }
+    if (tail.size() >= 4 &&
+        (has(stemLower, tail) || has(nameLower, tail))) {
+        score = (std::max)(score, 90 + static_cast<int>(tail.size()));
+    }
+    // 已知对不上的：ZuneMusic（媒体播放器）的进程是 Music.UI.exe 等
+    static const wchar_t* kAliases[][2] = {
+        {L"zunemusic", L"music.ui"},
+        {L"zunemusic", L"microsoft.media.player"},
+        {L"windowsmediaplayer", L"wmplayer"},
+    };
+    for (const auto& alias : kAliases) {
+        if (has(aumidLower, alias[0]) && has(stemLower, alias[1])) {
+            score = (std::max)(score, 140);
+        }
+    }
+    return score;
+}
+
+// AUMID 的兜底显示名：取 "!" 之后的实例名 / 包名最后一段
+std::wstring AumidFallbackName(const std::wstring& aumid) {
+    std::wstring name = aumid;
+    const size_t bang = name.find_last_of(L'!');
+    if (bang != std::wstring::npos) {
+        name = name.substr(bang + 1);
+    }
+    const size_t underscore = name.find(L'_');
+    if (underscore != std::wstring::npos) {
+        name = name.substr(0, underscore);
+    }
+    const size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot + 1 < name.size()) {
+        name = name.substr(dot + 1);
+    }
+    return name.empty() ? aumid : name;
+}
+
+// 纯媒体应用没有音频会话，只能按 AUMID 猜进程：遍历进程快照取最匹配的
+// exe（只为图标和显示名）。仅在"新出现一个纯媒体应用"时调用一次，结果缓存。
+std::wstring FindProcessPathForAumid(const std::wstring& aumid, DWORD& pid) {
+    pid = 0;
+    const std::wstring aumidLower = LowerCopy(aumid);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return L"";
+    }
+    int bestScore = 0;
+    std::wstring bestPath;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID <= 4) {
+                continue;
+            }
+            const std::wstring path = QueryProcessImagePath(entry.th32ProcessID);
+            if (path.empty()) {
+                continue;
+            }
+            const std::wstring stem = LowerCopy(ExeBaseName(path));
+            const int score = AumidMatchScore(aumidLower, stem, L"");
+            if (score > bestScore) {
+                bestScore = score;
+                bestPath = path;
+                pid = entry.th32ProcessID;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return bestScore >= 60 ? bestPath : L"";
+}
+
+// 把 SMTC 快照并进音频应用列表：能按 AUMID/进程名对上的共用一行，
+// 对不上的（只在后台暂停的媒体应用）单独补一行，只有媒体控件没有滑条。
+void MergeMediaIntoAudioApps(AppState& s, std::vector<AudioAppEntry>& apps,
+                             const std::vector<MediaSessionSnapshot>& media) {
+    std::vector<bool> used(apps.size(), false);
+    for (const MediaSessionSnapshot& session : media) {
+        if (session.aumid.empty() || session.aumid == L":unknown") {
+            continue;
+        }
+        const std::wstring aumidLower = LowerCopy(session.aumid);
+        int bestIndex = -1;
+        int bestScore = 0;
+        for (size_t i = 0; i < apps.size(); ++i) {
+            if (used[i] || apps[i].key == L":system") {
+                continue;
+            }
+            const std::wstring stem = LowerCopy(ExeBaseName(apps[i].exePath));
+            const std::wstring name = LowerCopy(apps[i].name);
+            const int score = AumidMatchScore(aumidLower, stem, name);
+            if (score > bestScore) {
+                bestScore = score;
+                bestIndex = static_cast<int>(i);
+            }
+        }
+
+        AudioAppEntry* target = nullptr;
+        if (bestIndex >= 0 && bestScore >= 60) {
+            target = &apps[bestIndex];
+            used[bestIndex] = true;
+        } else {
+            AudioAppEntry entry;
+            entry.key = L":media:" + aumidLower;
+            entry.hasMedia = true;
+            entry.mediaOnly = true;
+            entry.volume = 1.0f;
+            DWORD pid = 0;
+            std::wstring path;
+            auto cached = s.mediaAppPaths.find(aumidLower);
+            if (cached != s.mediaAppPaths.end()) {
+                path = cached->second;
+            } else {
+                path = FindProcessPathForAumid(session.aumid, pid);
+                s.mediaAppPaths.emplace(aumidLower, path);
+            }
+            entry.pid = pid;
+            if (!path.empty()) {
+                entry.exePath = path;
+                const std::wstring desc = ExeDisplayName(LowerCopy(path));
+                entry.name = !desc.empty() ? desc : ExeBaseName(path);
+            } else {
+                entry.name = AumidFallbackName(session.aumid);
+            }
+            apps.push_back(std::move(entry));
+            target = &apps.back();
+        }
+
+        target->hasMedia = true;
+        target->mediaId = session.id;
+        target->mediaTitle = !session.title.empty() ? session.title : session.artist;
+        target->mediaPlaying = session.playing;
+        target->mediaCanPrevious = session.canPrevious;
+        target->mediaCanPlayPause = session.canPlayPause;
+        target->mediaCanNext = session.canNext;
+    }
+
+    std::sort(apps.begin(), apps.end(),
+              [](const AudioAppEntry& a, const AudioAppEntry& b) {
+                  return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+}
+
+// 重新枚举应用列表：返回 true = 内容有变化（行数/应用/音量/静音/媒体），需要重绘。
 bool RefreshAudioApps(AppState& s) {
     std::vector<AudioAppEntry> next;
     if (!EnumerateAudioApps(next)) {
         next.clear();
     }
+    std::vector<MediaSessionSnapshot> media;
+    unsigned long long mediaVersion = 0;
+    s.mediaWorker.Snapshot(media, mediaVersion);
+    (void)mediaVersion;  // 快照内容本身就是判据，不需要版本号
+    MergeMediaIntoAudioApps(s, next, media);
+
+    // 只留"正在出声"或"有媒体会话"的应用：暂停的播放器没有活动音频会话，
+    // 但媒体行必须留下（滑条继续可调、播放键能恢复）；纯静默又没媒体的应用
+    // （如后台开着的音乐软件）照旧不显示，保持音量合成器"谁在出声"的语义。
+    next.erase(std::remove_if(next.begin(), next.end(),
+                              [](const AudioAppEntry& entry) {
+                                  return !entry.active && !entry.hasMedia;
+                              }),
+               next.end());
 
     bool changed = next.size() != s.audioApps.size();
     if (!changed) {
@@ -2730,7 +3339,13 @@ bool RefreshAudioApps(AppState& s) {
             const AudioAppEntry& b = s.audioApps[i];
             const bool volDiff = a.volume > b.volume + 0.004f ||
                                   b.volume > a.volume + 0.004f;
-            if (a.key != b.key || a.muted != b.muted || volDiff) {
+            if (a.key != b.key || a.muted != b.muted || volDiff ||
+                a.hasMedia != b.hasMedia || a.mediaOnly != b.mediaOnly ||
+                a.mediaId != b.mediaId || a.mediaTitle != b.mediaTitle ||
+                a.mediaPlaying != b.mediaPlaying ||
+                a.mediaCanPrevious != b.mediaCanPrevious ||
+                a.mediaCanPlayPause != b.mediaCanPlayPause ||
+                a.mediaCanNext != b.mediaCanNext) {
                 changed = true;
                 break;
             }
@@ -3174,22 +3789,37 @@ RectF AudioRowRect(const AudioPanelLayout& lay, int visibleIndex) {
                  static_cast<float>(lay.rowHeight));
 }
 
-// 一行内部：图标（点击 = 该应用静音）、名称、滑条、百分比
-void AudioRowParts(AppState& s, const RectF& row, RectF& icon, RectF& name,
-                   RectF& slider, RectF& pct) {
+// 一行内部：上半行 = 图标 / 名称 / 媒体标题 / 三个媒体按钮，
+// 下半行 = 通栏音量滑条 + 百分比（用户要求：滑条放在图标/名称/标题下面）
+AudioRowRects AudioRowParts(AppState& s, const RectF& row) {
     const float k = s.scale;
     const float pad = static_cast<float>(MulDiv(kVolumePanelPad, s.dpi, 96));
     const float iconSize = kVolumeIconSize * k;
-    const float pctW = 44.0f * k;
-    icon = RectF(row.X + pad, row.Y + (row.Height - iconSize) * 0.5f, iconSize,
-                 iconSize);
-    pct = RectF(row.X + row.Width - pad - pctW, row.Y, pctW, row.Height);
-    const float sliderW = 110.0f * k;
-    slider = RectF(pct.X - 10.0f * k - sliderW,
-                   row.Y + row.Height * 0.5f - 2.0f * k, sliderW, 4.0f * k);
-    const float nameX = icon.X + icon.Width + 10.0f * k;
-    name = RectF(nameX, row.Y, (std::max)(1.0f, slider.X - 10.0f * k - nameX),
-                 row.Height);
+    const float pctW = 42.0f * k;
+    const float button = kMediaButtonSize * k;
+    const float gap = kMediaButtonGap * k;
+    AudioRowRects r;
+    r.icon = RectF(row.X + pad, row.Y + 8.0f * k, iconSize, iconSize);
+
+    // 三个媒体按钮：上半行右侧（列宽固定：没有媒体会话的行也保留这一列）
+    const float buttonY = row.Y + 7.0f * k;
+    r.next = RectF(row.X + row.Width - pad - button, buttonY, button, button);
+    r.playPause = RectF(r.next.X - gap - button, buttonY, button, button);
+    r.previous = RectF(r.playPause.X - gap - button, buttonY, button, button);
+
+    const float nameX = r.icon.X + r.icon.Width + 10.0f * k;
+    const float textW = (std::max)(1.0f, r.previous.X - 8.0f * k - nameX);
+    r.name = RectF(nameX, row.Y + 3.0f * k, textW, 20.0f * k);
+    r.title = RectF(nameX, row.Y + 22.0f * k, textW, 16.0f * k);
+
+    // 下半行：滑条从名称左缘起，右端留给百分比
+    r.pct = RectF(row.X + row.Width - pad - pctW, row.Y + 41.0f * k, pctW,
+                  18.0f * k);
+    const float sliderX = nameX;
+    const float sliderRight = r.pct.X - 8.0f * k;
+    r.slider = RectF(sliderX, row.Y + 48.0f * k,
+                     (std::max)(1.0f, sliderRight - sliderX), 4.0f * k);
+    return r;
 }
 
 // 兜底图标配色：按分组键哈希取一个稳定的颜色（同一个应用永远同色）
@@ -3239,6 +3869,24 @@ void DrawAudioAppIcon(Graphics& g, AppState& s, const AudioAppEntry& entry,
     g.DrawString(ch, 1, &font, r, &center, &text);
 }
 
+// 行内媒体按钮：Segoe MDL2 图标 + 悬停圆形底。禁用（播放器不支持）时变暗。
+void DrawMediaButton(Graphics& g, float k, const RectF& r, const wchar_t* glyph,
+                     bool hovered, bool enabled) {
+    if (hovered && enabled) {
+        SolidBrush hoverBg(Color(46, 255, 255, 255));
+        g.FillEllipse(&hoverBg, r.X + 1.0f * k, r.Y + 1.0f * k,
+                      r.Width - 2.0f * k, r.Height - 2.0f * k);
+    }
+    FontFamily iconFamily(L"Segoe MDL2 Assets");
+    Gdiplus::Font iconFont(&iconFamily, 11.5f * k, FontStyleRegular, UnitPixel);
+    StringFormat center;
+    center.SetAlignment(StringAlignmentCenter);
+    center.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush brush(enabled ? Color(238, 255, 255, 255)
+                             : Color(70, 255, 255, 255));
+    g.DrawString(glyph, -1, &iconFont, r, &center, &brush);
+}
+
 // 绘制面板内容（面板窗口客户区，(0,0) 为面板左上角）
 void DrawAudioPanelContent(Graphics& g, AppState& s) {
     const float k = s.scale;
@@ -3286,15 +3934,15 @@ void DrawAudioPanelContent(Graphics& g, AppState& s) {
     SolidBrush nameBrush(Color(238, 255, 255, 255));
     SolidBrush dimBrush(Color(150, 255, 255, 255));
 
-    // 标题栏："应用音量" + 正在播放的应用数
+    // 标题栏："音量与播放" + 应用数
     RectF titleR(pad, 0.0f, lay.width - pad * 2.0f,
                  static_cast<float>(lay.headerHeight));
-    g.DrawString(L"应用音量", -1, &titleFont, titleR, &nearSf, &titleBrush);
+    g.DrawString(L"音量与播放", -1, &titleFont, titleR, &nearSf, &titleBrush);
 
     const int total = static_cast<int>(s.audioApps.size());
     wchar_t countText[64] = {};
     if (total > 0) {
-        swprintf_s(countText, L"%d 个应用在播放", total);
+        swprintf_s(countText, L"%d 个应用", total);
     }
     if (countText[0]) {
         g.DrawString(countText, -1, &smallFont, titleR, &farSf, &dimBrush);
@@ -3303,12 +3951,12 @@ void DrawAudioPanelContent(Graphics& g, AppState& s) {
     const float dividerY = static_cast<float>(lay.headerHeight) - 0.5f;
     g.DrawLine(&divider, pad, dividerY, lay.width - pad, dividerY);
 
-    // 空列表：占位文案（没有应用在播放声音）
+    // 空列表：占位文案（没有应用在播放声音/媒体）
     if (total == 0) {
         StringFormat centerSf;
         centerSf.SetAlignment(StringAlignmentCenter);
         centerSf.SetLineAlignment(StringAlignmentCenter);
-        g.DrawString(L"当前没有应用在播放声音", -1, &nameFont, lay.body,
+        g.DrawString(L"当前没有应用在播放声音或媒体", -1, &nameFont, lay.body,
                      &centerSf, &dimBrush);
         return;
     }
@@ -3320,8 +3968,7 @@ void DrawAudioPanelContent(Graphics& g, AppState& s) {
         }
         const AudioAppEntry& entry = s.audioApps[index];
         const RectF row = AudioRowRect(lay, i);
-        RectF iconR, nameR, sliderR, pctR;
-        AudioRowParts(s, row, iconR, nameR, sliderR, pctR);
+        const AudioRowRects rr = AudioRowParts(s, row);
 
         // 行悬停：圆角浅色底
         if (s.volumeHoverRow == index) {
@@ -3333,16 +3980,56 @@ void DrawAudioPanelContent(Graphics& g, AppState& s) {
             g.FillPath(&hlBrush, &hlPath);
         }
 
-        DrawAudioAppIcon(g, s, entry, iconR);
+        DrawAudioAppIcon(g, s, entry, rr.icon);
 
-        // 应用名：超出宽度用省略号截断
-        const GraphicsState clipState = g.Save();
-        g.SetClip(nameR);
-        g.DrawString(entry.name.c_str(), -1, &nameFont, nameR, &nameSf,
-                     &nameBrush);
-        g.Restore(clipState);
+        // 应用名：有媒体会话时占上半行（下面一行是播放标题）；否则在上半行
+        // 垂直居中（下半行永远是滑条，不能压过去）
+        RectF nameR = rr.name;
+        if (!entry.hasMedia) {
+            nameR.Y = row.Y + 2.0f * k;
+            nameR.Height = 36.0f * k;
+        }
+        {
+            const GraphicsState clipState = g.Save();
+            g.SetClip(nameR);
+            g.DrawString(entry.name.c_str(), -1, &nameFont, nameR, &nameSf,
+                         &nameBrush);
+            g.Restore(clipState);
+        }
+
+        if (entry.hasMedia) {
+            // 播放标题（播放器没上报就显示状态，至少能看出"暂停/播放中"）
+            std::wstring subtitle = entry.mediaTitle;
+            if (subtitle.empty()) {
+                subtitle = entry.mediaPlaying ? L"正在播放" : L"已暂停";
+            }
+            {
+                const GraphicsState clipState = g.Save();
+                g.SetClip(rr.title);
+                g.DrawString(subtitle.c_str(), -1, &smallFont, rr.title, &nameSf,
+                             &dimBrush);
+                g.Restore(clipState);
+            }
+
+            const bool hoverRow = s.volumeHoverRow == index;
+            DrawMediaButton(g, k, rr.previous, L"\uE892",
+                            hoverRow && s.volumeHoverPart == kAudioPartPrevious,
+                            entry.mediaCanPrevious);
+            DrawMediaButton(g, k, rr.playPause,
+                            entry.mediaPlaying ? L"\uE769" : L"\uE768",
+                            hoverRow && s.volumeHoverPart == kAudioPartPlayPause,
+                            entry.mediaCanPlayPause);
+            DrawMediaButton(g, k, rr.next, L"\uE893",
+                            hoverRow && s.volumeHoverPart == kAudioPartNext,
+                            entry.mediaCanNext);
+        }
+
+        if (entry.mediaOnly) {
+            continue;  // 没有音频会话：没有可调的音量，不画滑条/百分比
+        }
 
         // 滑条：轨道 + 已填充部分 + 圆形滑块
+        const RectF& sliderR = rr.slider;
         const float trackRadius = sliderR.Height * 0.5f;
         GraphicsPath trackPath;
         AddRoundedRectPath(trackPath, sliderR, trackRadius);
@@ -3376,7 +4063,7 @@ void DrawAudioPanelContent(Graphics& g, AppState& s) {
         }
         SolidBrush valueBrush(entry.muted ? Color(215, 255, 168, 120)
                                           : Color(200, 255, 255, 255));
-        g.DrawString(valueText, -1, &smallFont, pctR, &farSf, &valueBrush);
+        g.DrawString(valueText, -1, &smallFont, rr.pct, &farSf, &valueBrush);
     }
 
     // 超过一屏：细滚动条（滚轮滚动，见 WM_MOUSEWHEEL）
@@ -3464,7 +4151,7 @@ void RedrawAudioPanel(AppState& s) {
     PresentVolumePanel(s);
 }
 
-// 面板窗口命中：客户区坐标 -> 行号 + 部位（图标 / 滑条）
+// 面板窗口命中：客户区坐标 -> 行号 + 部位（图标 / 滑条 / 三个媒体按钮）
 AudioPanelHit AudioPanelHitTest(AppState& s, int x, int y) {
     AudioPanelHit hit;
     const AudioPanelLayout lay = ComputeAudioLayout(s);
@@ -3482,16 +4169,36 @@ AudioPanelHit AudioPanelHitTest(AppState& s, int x, int y) {
     if (index < 0 || index >= static_cast<int>(s.audioApps.size())) {
         return hit;
     }
+    const AudioAppEntry& entry = s.audioApps[index];
     const RectF row = AudioRowRect(lay, visible);
-    RectF iconR, nameR, sliderR, pctR;
-    AudioRowParts(s, row, iconR, nameR, sliderR, pctR);
+    const AudioRowRects rr = AudioRowParts(s, row);
     hit.row = index;
 
     const float k = s.scale;
-    if (x >= iconR.X - 4.0f * k && x <= iconR.X + iconR.Width + 4.0f * k) {
+    const auto inRect = [](const RectF& r, int px, int py) {
+        return r.Contains(static_cast<REAL>(px), static_cast<REAL>(py));
+    };
+    if (x >= rr.icon.X - 4.0f * k &&
+        x <= rr.icon.X + rr.icon.Width + 4.0f * k) {
         hit.part = kAudioPartMute;  // 图标 = 该应用静音开关（同 Windows 合成器）
-    } else if (x >= sliderR.X - 6.0f * k &&
-               x <= sliderR.X + sliderR.Width + 6.0f * k) {
+        return hit;
+    }
+    if (entry.hasMedia) {
+        if (inRect(rr.previous, x, y)) {
+            hit.part = kAudioPartPrevious;
+            return hit;
+        }
+        if (inRect(rr.playPause, x, y)) {
+            hit.part = kAudioPartPlayPause;
+            return hit;
+        }
+        if (inRect(rr.next, x, y)) {
+            hit.part = kAudioPartNext;
+            return hit;
+        }
+    }
+    if (!entry.mediaOnly && x >= rr.slider.X - 6.0f * k &&
+        x <= rr.slider.X + rr.slider.Width + 6.0f * k) {
         hit.part = kAudioPartSlider;
     }
     return hit;
@@ -3523,6 +4230,9 @@ void ToggleAudioRowMute(AppState& s, int row) {
         return;
     }
     AudioAppEntry& entry = s.audioApps[row];
+    if (entry.sessions.empty()) {
+        return;  // 纯媒体行没有音频会话，没有可切换的静音
+    }
     const bool muted = !entry.muted;
     for (const AudioSessionRef& session : entry.sessions) {
         if (session.volume) {
@@ -3530,6 +4240,40 @@ void ToggleAudioRowMute(AppState& s, int row) {
         }
     }
     entry.muted = muted;
+}
+
+// 点击行内媒体按钮：把命令排给后台媒体线程，并立刻按"播放/暂停"乐观反馈。
+// 真正的状态以 SMTC 下一拍上报为准（系统状态传播有几百毫秒延迟）。
+void TriggerAudioRowMedia(AppState& s, int row, int part) {
+    if (row < 0 || row >= static_cast<int>(s.audioApps.size())) {
+        return;
+    }
+    AudioAppEntry& entry = s.audioApps[row];
+    if (!entry.hasMedia || entry.mediaId.empty()) {
+        return;
+    }
+    int kind = kMediaCommandTogglePlayPause;
+    if (part == kAudioPartPrevious) {
+        if (!entry.mediaCanPrevious) {
+            return;
+        }
+        kind = kMediaCommandPrevious;
+    } else if (part == kAudioPartNext) {
+        if (!entry.mediaCanNext) {
+            return;
+        }
+        kind = kMediaCommandNext;
+    } else if (part == kAudioPartPlayPause) {
+        if (!entry.mediaCanPlayPause) {
+            return;
+        }
+    } else {
+        return;
+    }
+    // 不在这里翻转本地 playing：后台线程执行后会带着"期望状态"发快照回来，
+    // 这样不会被下一拍音频轮询用旧状态顶回去（避免图标闪一下又弹回）。
+    s.mediaWorker.Enqueue(entry.mediaId, kind);
+    RedrawAudioPanel(s);
 }
 
 // 面板里是否所有应用都被静音（顶栏喇叭字形据此显示静音态）
@@ -3572,6 +4316,20 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_NCHITTEST:
         return HTCLIENT;
 
+    case WM_SETCURSOR:
+        // 可点部位（媒体按钮 / 滑条 / 图标）显示手型，其余保持箭头
+        if (s && LOWORD(lParam) == HTCLIENT) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const AudioPanelHit hit = AudioPanelHitTest(*s, pt.x, pt.y);
+            SetCursor(LoadCursorW(nullptr, hit.part != kAudioPartNone
+                                               ? IDC_HAND
+                                               : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+
     case WM_WINDOWPOSCHANGING: {
         // 音量面板是置顶浮层：任何 Z 序变化都强制保持置顶，防止被普通窗口覆盖
         auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
@@ -3602,10 +4360,9 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             const int visibleIdx = s->volumeDragRow - lay.firstRow;
             if (visibleIdx >= 0 && visibleIdx < lay.visibleRows) {
                 const RectF row = AudioRowRect(lay, visibleIdx);
-                RectF iconR, nameR, sliderR, pctR;
-                AudioRowParts(*s, row, iconR, nameR, sliderR, pctR);
+                const AudioRowRects rr = AudioRowParts(*s, row);
                 ApplyAudioRowVolume(*s, s->volumeDragRow,
-                                    AudioSliderRatio(sliderR, pt.x));
+                                    AudioSliderRatio(rr.slider, pt.x));
                 RedrawAudioPanel(*s);
             }
             return 0;
@@ -3664,18 +4421,22 @@ LRESULT CALLBACK VolumePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             // 点行首应用图标 = 该应用静音开关（同 Windows 音量合成器）
             ToggleAudioRowMute(*s, hit.row);
             RedrawAudioPanel(*s);
+        } else if (hit.part == kAudioPartPrevious ||
+                   hit.part == kAudioPartPlayPause ||
+                   hit.part == kAudioPartNext) {
+            // 上一个 / 播放暂停 / 下一个：排队给后台媒体线程执行
+            TriggerAudioRowMedia(*s, hit.row, hit.part);
         } else if (hit.part == kAudioPartSlider) {
             const AudioPanelLayout lay = ComputeAudioLayout(*s);
             const int visibleIdx = hit.row - lay.firstRow;
             if (visibleIdx >= 0 && visibleIdx < lay.visibleRows) {
                 const RectF row = AudioRowRect(lay, visibleIdx);
-                RectF iconR, nameR, sliderR, pctR;
-                AudioRowParts(*s, row, iconR, nameR, sliderR, pctR);
+                const AudioRowRects rr = AudioRowParts(*s, row);
                 s->volumeDragging = true;
                 s->volumeDragRow = hit.row;
                 SetCapture(hwnd);
                 ApplyAudioRowVolume(*s, hit.row,
-                                    AudioSliderRatio(sliderR, pt.x));
+                                    AudioSliderRatio(rr.slider, pt.x));
                 RedrawAudioPanel(*s);
             }
         }
@@ -3782,18 +4543,22 @@ void SetVolumeOpen(AppState& s, bool open) {
     }
     s.volumeOpen = open;
     if (open) {
-        // 展开瞬间枚举一次：谁是"正在播放声音的应用"以此刻为准
+        // 展开瞬间枚举一次：谁是"正在播放声音/媒体的应用"以此刻为准
         s.volumeScroll = 0;
         s.volumeHoverRow = -1;
         s.volumeHoverPart = kAudioPartNone;
         s.volumeDragging = false;
         s.volumeDragRow = -1;
+        // 每次展开重新按 AUMID 找一次进程（应用可能刚启动/刚换路径）
+        s.mediaAppPaths.clear();
+        s.mediaWorker.Start(s.hwnd);
         RefreshAudioApps(s);
         ShowVolumePanel(s);
         // 展开期间短轮询：新应用开始出声自动出现、停止出声自动消失
         SetTimer(s.hwnd, kAudioRefreshTimerId, kAudioRefreshMs, nullptr);
     } else {
         // 面板关闭即停轮询（零轮询），并释放会话引用（下次展开重新枚举）
+        s.mediaWorker.SetEnabled(false);
         KillTimer(s.hwnd, kAudioRefreshTimerId);
         s.volumeDragging = false;
         s.volumeDragRow = -1;
@@ -4976,6 +5741,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case kMediaSnapshotMsg:
+        // 后台媒体线程：会话列表 / 标题 / 播放状态有变化。只在面板展开时重画。
+        if (s && s->volumeOpen) {
+            const int beforeHeight = ComputeAudioLayout(*s).height;
+            if (RefreshAudioApps(*s)) {
+                if (ComputeAudioLayout(*s).height != beforeHeight) {
+                    ShowVolumePanel(*s);
+                } else {
+                    RedrawAudioPanel(*s);
+                }
+            }
+        }
+        return 0;
+
     case kDockFocusMsg: {
         // Dock 点击"已打开的应用"后请求顶栏聚焦该应用窗口：Dock 已经把它
         // 切到前台，这里直接应用目标可以省掉一拍前台事件的等待；拿不到
@@ -5211,6 +5990,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd, kQuickSettingsAlignTimerId);
         ChromeSyncStop();  // 先停网络线程（会向本窗口发状态消息，需在窗口销毁前）
         UninstallVolumeHook();
+        if (s) {
+            s->mediaWorker.Stop();  // 停媒体线程：它也会向本窗口 PostMessage
+        }
         if (s && (s->hasTarget || s->targetHwnd != nullptr)) {
             NotifyDockTargetChanged(nullptr);
         }
