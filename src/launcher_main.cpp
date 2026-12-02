@@ -3,13 +3,16 @@
 // 功能：
 //   - 固定网格排列应用图标
 //   - 支持把 .exe / .lnk 从资源管理器拖入组件添加应用
+//   - 启动时自动读取开始菜单（当前用户 + 所有用户）补充应用，
+//     空白区域右键菜单可关闭自动导入或手动重新导入
 //   - 单击图标打开应用
 //   - 组件内拖动应用排序；应用拖到应用上释放可创建文件夹
 //   - 打开文件夹后在组件内显示文件夹子面板
 //   - 文件夹内应用可拖出，仅剩一个应用时自动解散文件夹
-//   - 空白区域左右拖动翻页
+//   - 空白区域（含图标之间的空隙）左右拖动翻页
 //   - 拖动应用到右边缘停留可切页/新建页；左边缘停留可切上一页
-//   - 顶部手柄可拖动整个组件；右键菜单可移除应用或退出
+//   - 顶部手柄可拖动整个组件；右键菜单可打开文件所在位置/移除应用/退出
+//     （文件夹内应用的菜单与文件夹外完全一致）
 //   - 数据保存在 HKCU\Software\DesktopLauncher
 
 #ifndef UNICODE
@@ -118,11 +121,19 @@ constexpr float kSpringStiffness = 400.0f; // 回弹弹簧刚度
 constexpr float kSpringDamping = 13.0f;    // 回弹阻尼
 constexpr int kPressTintAlpha = 85;        // 按下时暗色遮罩强度
 
+// 主网格图标命中判定的外扩量（96DPI 像素）：图标本体之外留一点手感容差，
+// 容差之外的单元格留白（图标之间的空隙）属于空白区域——在空隙上按下
+// 拖动是翻页，不是拖动应用（见 HitMainApp）。
+constexpr float kMainIconHitPad = 3.0f;
+
 constexpr int kMenuAppOpen = 2001;
 constexpr int kMenuAppRemove = 2002;
 constexpr int kMenuExit = 2003;
 constexpr int kMenuFolderOpen = 2004;
 constexpr int kMenuFolderRename = 2005;
+constexpr int kMenuAppOpenLocation = 2006; // 打开应用所在路径
+constexpr int kMenuImportStartMenu = 2007; // 立即从开始菜单导入应用
+constexpr int kMenuToggleAutoImport = 2008; // 是否在启动时自动导入
 
 struct AppEntry {
     int type = 0; // 0 空，1 应用，2 文件夹
@@ -198,6 +209,9 @@ struct AppState {
     std::map<std::wstring, Gdiplus::Bitmap*> iconCache;
 
     bool dirty = false;
+
+    // 启动时是否自动读取开始菜单补充应用（右键菜单可切换）
+    bool autoImportStartMenu = true;
 
     // 页面预渲染缓存：滑动/翻页动画期间每帧只对整页位图做 blit，
     // 不再逐图标/逐文字重绘，帧率显著提升。
@@ -1073,15 +1087,34 @@ RectF MainGridRect(const AppState& s) {
     return RectF(left, top, right - left, bottom - top);
 }
 
-RectF MainCellRect(const AppState& s, int slot) {
+RectF MainCellRect(const AppState& s, int slot, float offsetX = 0.0f) {
     const RectF grid = MainGridRect(s);
     const int col = slot % kCols;
     const int row = slot / kCols;
     const float cw = grid.Width / kCols;
     const float ch = grid.Height / kRows;
-    return RectF(grid.X + col * cw + 4.0f * s.scale,
+    return RectF(grid.X + offsetX + col * cw + 4.0f * s.scale,
                  grid.Y + row * ch + 4.0f * s.scale,
                  cw - 8.0f * s.scale, ch - 8.0f * s.scale);
+}
+
+// 主网格图标在单元格里的位置（绘制与命中判定共用，保证两者一致）
+RectF MainIconRect(const AppState& s, int slot, float offsetX = 0.0f) {
+    const float k = s.scale;
+    const RectF cell = MainCellRect(s, slot, offsetX);
+    const float iconSize = (std::min)(cell.Width, cell.Height) * 0.62f;
+    return RectF(cell.X + (cell.Width - iconSize) * 0.5f,
+                 cell.Y + 7.0f * k, iconSize, iconSize);
+}
+
+RectF MainLabelRect(const AppState& s, int slot, float offsetX = 0.0f) {
+    const float k = s.scale;
+    const RectF cell = MainCellRect(s, slot, offsetX);
+    const RectF icon = MainIconRect(s, slot, offsetX);
+    return RectF(cell.X + 2.0f * k,
+                 icon.Y + icon.Height + 3.0f * k,
+                 cell.Width - 4.0f * k,
+                 (std::max)(1.0f, cell.Height - icon.Height - 8.0f * k));
 }
 
 int HitMainSlot(const AppState& s, POINT client) {
@@ -1093,6 +1126,62 @@ int HitMainSlot(const AppState& s, POINT client) {
     const int col = static_cast<int>((x - grid.X) / (grid.Width / kCols));
     const int row = static_cast<int>((y - grid.Y) / (grid.Height / kRows));
     return row * kCols + col;
+}
+
+// 标签实际占用的矩形（文字居中绘制）；只把文字本身算作应用区域，
+// 文字两侧的留白仍属于可拖动翻页的空隙。
+RectF MeasureLabelTextRect(const AppState& s, const std::wstring& text,
+                           const RectF& labelRect) {
+    Gdiplus::Bitmap probe(1, 1);
+    Graphics g(&probe);
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoFitBlackBox);
+    RectF bounds;
+    g.MeasureString(text.c_str(), -1, s.fontLabel, PointF(0.0f, 0.0f), &sf,
+                   &bounds);
+    const float w = (std::min)(bounds.Width, labelRect.Width);
+    const float h = (std::min)(bounds.Height, labelRect.Height);
+    return RectF(labelRect.X + (labelRect.Width - w) * 0.5f,
+                 labelRect.Y + (labelRect.Height - h) * 0.5f, w, h);
+}
+
+// 命中应用/文件夹条目：图标本体（含少量容差）或标签文字才算命中；
+// 图标与标签之间的空隙、图标四周的留白都返回 -1（交给空白区域拖动翻页）。
+// 拖动排序/建文件夹的落点定位仍用 HitMainSlot，拖到空隙松手也能落到
+// 最近的格子。
+int HitMainApp(const AppState& s, POINT client) {
+    const int slot = HitMainSlot(s, client);
+    if (slot < 0 || s.currentPage < 0 ||
+        s.currentPage >= static_cast<int>(s.pages.size())) {
+        return -1;
+    }
+    const AppEntry& entry = s.pages[s.currentPage].slots[slot];
+    if (entry.type == 0) return -1;
+
+    const float x = static_cast<float>(client.x);
+    const float y = static_cast<float>(client.y);
+
+    const float pad = kMainIconHitPad * s.scale;
+    const RectF icon = MainIconRect(s, slot);
+    if (x >= icon.X - pad && x < icon.X + icon.Width + pad &&
+        y >= icon.Y - pad && y < icon.Y + icon.Height + pad) {
+        return slot;
+    }
+
+    const std::wstring label =
+        (entry.type == 2)
+            ? (entry.folderName.empty() ? L"文件夹" : entry.folderName)
+            : DisplayNameOf(entry.path);
+    const RectF text =
+        MeasureLabelTextRect(s, label, MainLabelRect(s, slot));
+    if (x >= text.X && x < text.X + text.Width &&
+        y >= text.Y && y < text.Y + text.Height) {
+        return slot;
+    }
+    return -1;
 }
 
 RectF FolderPanelRect(const AppState& s) {
@@ -1529,7 +1618,7 @@ bool PressTargetMatches(const AppState& s, POINT client) {
     if (s.pressInFolder) {
         return HitFolderChild(s, client) == s.pressChild;
     }
-    return HitMainSlot(s, client) == s.pressSlot &&
+    return HitMainApp(s, client) == s.pressSlot &&
            s.currentPage == s.pressPage;
 }
 
@@ -1667,18 +1756,7 @@ void DrawPageGridAt(Graphics& g, AppState& s, int pageIndex, float offsetX) {
         const AppEntry& entry = page.slots[slot];
         if (entry.type == 0) continue;
 
-        const int col = slot % kCols;
-        const int row = slot / kCols;
-        const float cw = grid.Width / kCols;
-        const float ch = grid.Height / kRows;
-        const RectF cell(grid.X + col * cw + 4.0f * k,
-                         grid.Y + row * ch + 4.0f * k,
-                         cw - 8.0f * k, ch - 8.0f * k);
-
-        const float iconSize = std::min(cell.Width, cell.Height) * 0.62f;
-        const RectF iconRect(cell.X + (cell.Width - iconSize) / 2.0f,
-                             cell.Y + 7.0f * k,
-                             iconSize, iconSize);
+        const RectF iconRect = MainIconRect(s, slot, offsetX);
 
         // 安卓风格按压动画：图标围绕中心缩放 + 触摸遮罩
         const bool pressed =
@@ -1702,10 +1780,7 @@ void DrawPageGridAt(Graphics& g, AppState& s, int pageIndex, float offsetX) {
                                                 ? L"文件夹"
                                                 : entry.folderName)
                                          : DisplayNameOf(entry.path);
-        RectF textRect(cell.X + 2.0f * k,
-                       iconRect.Y + iconRect.Height + 3.0f * k,
-                       cell.Width - 4.0f * k,
-                       cell.Height - iconRect.Height - 8.0f * k);
+        const RectF textRect = MainLabelRect(s, slot, offsetX);
 
         if (s.renamingFolder && s.renamePage == pageIndex &&
             s.renameSlot == slot) {
@@ -2176,13 +2251,6 @@ void HideDragGhost() {
 
 // ---------- 拖拽逻辑 ----------
 
-int HitMainAppSlot(const AppState& s, POINT client) {
-    const int slot = HitMainSlot(s, client);
-    if (slot < 0 || s.currentPage < 0 ||
-        s.currentPage >= static_cast<int>(s.pages.size())) return -1;
-    return (s.pages[s.currentPage].slots[slot].type != 0) ? slot : -1;
-}
-
 void OnClick(AppState& s, POINT client);
 
 void ResetDrag(AppState& s) {
@@ -2444,7 +2512,7 @@ void OnLeftButtonDown(AppState& s, WPARAM wParam, LPARAM lParam) {
         return; // 翻页动画过程中忽略网格点击
     }
 
-    const int slot = HitMainSlot(s, client);
+    const int slot = HitMainApp(s, client);
     if (slot >= 0 && s.pages[s.currentPage].slots[slot].type != 0) {
         s.dragMode = AppState::DragMode::MainApp;
         s.dragPage = s.currentPage;
@@ -2452,6 +2520,7 @@ void OnLeftButtonDown(AppState& s, WPARAM wParam, LPARAM lParam) {
         StartPress(s, false, s.currentPage, slot, -1);
         SetCapture(s.hwnd);
     } else {
+        // 图标之间的空隙 / 空白格子：拖动翻页
         s.dragMode = AppState::DragMode::PageSwipe;
         s.swipeStartX = client.x;
         s.swipeLastX = client.x;
@@ -2601,7 +2670,7 @@ void OnClick(AppState& s, POINT client) {
         return;
     }
 
-    const int slot = HitMainSlot(s, client);
+    const int slot = HitMainApp(s, client);
     if (slot >= 0 && s.currentPage < static_cast<int>(s.pages.size())) {
         const AppEntry& entry = s.pages[s.currentPage].slots[slot];
         if (entry.type == 1) {
@@ -2616,25 +2685,451 @@ void OnClick(AppState& s, POINT client) {
 
 // ---------- 右键菜单 ----------
 
+bool EndsWithNoCase(const std::wstring& text, const wchar_t* suffix) {
+    const size_t n = wcslen(suffix);
+    if (text.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (towlower(text[text.size() - n + i]) != towlower(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 快捷方式的“应用所在路径”按目标文件计算（与资源管理器“打开文件所在
+// 位置”一致）；解析失败（目标丢失 / 非文件快捷方式）时退回快捷方式自身。
+std::wstring ResolveAppLocation(const std::wstring& path) {
+    if (!EndsWithNoCase(path, L".lnk")) return path;
+    std::wstring target;
+    IShellLinkW* link = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IShellLinkW,
+                                   reinterpret_cast<void**>(&link))) && link) {
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(link->QueryInterface(IID_IPersistFile,
+                                           reinterpret_cast<void**>(&file))) && file) {
+            if (SUCCEEDED(file->Load(path.c_str(), STGM_READ))) {
+                wchar_t buf[MAX_PATH] = {};
+                WIN32_FIND_DATAW findData{};
+                if (SUCCEEDED(link->GetPath(buf, MAX_PATH, &findData, 0)) &&
+                    buf[0] != L'\0') {
+                    target = buf;
+                }
+            }
+            file->Release();
+        }
+        link->Release();
+    }
+    return target.empty() ? path : target;
+}
+
+// 在资源管理器中打开应用所在目录并选中该文件；目标不存在时给出提示
+void OpenContainingFolder(HWND owner, const std::wstring& path) {
+    std::wstring target = ResolveAppLocation(path);
+    if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        target = path; // 目标已被移动/卸载：退回快捷方式自身所在目录
+    }
+    if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::wstring message = L"找不到该应用的位置：\n" + path;
+        MessageBoxW(owner, message.c_str(), L"DesktopLauncher",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    // 优先用 Shell 接口在已打开的资源管理器窗口里定位选中；
+    // 失败时退回 explorer /select（会新开一个窗口）
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(target.c_str(), nullptr, &pidl, 0, nullptr)) &&
+        pidl) {
+        const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+        CoTaskMemFree(pidl);
+        if (SUCCEEDED(hr)) return;
+    }
+    const std::wstring params = L"/select,\"" + target + L"\"";
+    ShellExecuteW(owner, L"open", L"explorer.exe", params.c_str(), nullptr,
+                  SW_SHOWNORMAL);
+}
+
+// ---------- 开始菜单自动导入 ----------
+// 扫描开始菜单（当前用户 + 所有用户）里的 .lnk 快捷方式，把启动台还没有的
+// 应用自动补充到最后一页。只收“可独立启动的应用”：跳过卸载/帮助/文档/
+// 示例/网址等非应用快捷方式，跳过目标不存在（已卸载）的快捷方式，也跳过
+// Windows 自带系统工具（C:\Windows 下的管理单元/命令），需要时仍可手动
+// 从资源管理器拖入。
+// 自动导入在启动时执行一次，可在空白区域右键菜单里关闭；手动移除过的
+// 应用记入注册表 Skip 列表，以后不再自动导入（重新手动拖入会解除记录）。
+
+constexpr int kMaxSkipTargets = 512;
+
+bool IsJunkStartMenuName(const std::wstring& name) {
+    static const wchar_t* const kWords[] = {
+        L"卸载",        L"uninstall",  L"帮助",       L"help",
+        L"readme",      L"read me",    L"manual",     L"说明",
+        L"文档",        L"documentation", L"development kit", L"tools for",
+        L"release notes", L"更新日志", L"license",    L"许可",
+        L"website",     L"官网",       L"网站",       L"sample",
+        L"示例",        L"sdk",        L"reference",  L"参考",
+        L"关于",        L"about",      L"检查更新",   L"配置 java",
+        L"administrative tools", L"首选项", L"录制管理器",
+        L"policy tool", L"app cert",   L"compare",    L"mywigets",
+    };
+    std::wstring lower = name;
+    for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+    for (const wchar_t* word : kWords) {
+        if (lower.find(word) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+// 统一目标路径的写法（分隔符、大小写），用于“是不是同一个应用”的比较
+std::wstring NormalizeAppTarget(const std::wstring& path) {
+    std::wstring out = path;
+    for (auto& ch : out) {
+        ch = (ch == L'/') ? L'\\' : static_cast<wchar_t>(towlower(ch));
+    }
+    return out;
+}
+
+int CompareNoCase(const std::wstring& a, const std::wstring& b) {
+    const size_t n = (std::min)(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const wchar_t ca = static_cast<wchar_t>(towlower(a[i]));
+        const wchar_t cb = static_cast<wchar_t>(towlower(b[i]));
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+    if (a.size() == b.size()) return 0;
+    return (a.size() < b.size()) ? -1 : 1;
+}
+
+bool ContainsTarget(const std::vector<std::wstring>& targets,
+                    const std::wstring& normalized) {
+    for (const auto& target : targets) {
+        if (target == normalized) return true;
+    }
+    return false;
+}
+
+// Skip 列表：用户手动移除过的应用目标（小写规范化），避免下次启动又被导入
+void LoadSkipTargets(std::vector<std::wstring>& targets) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD count = std::clamp<DWORD>(ReadRegDword(key, L"SkipCount", 0),
+                                          0, kMaxSkipTargets);
+    for (DWORD i = 0; i < count; ++i) {
+        wchar_t name[32] = {};
+        swprintf_s(name, 32, L"Skip%03u", i);
+        const std::wstring value = ReadRegString(key, name);
+        if (!value.empty()) targets.push_back(NormalizeAppTarget(value));
+    }
+    RegCloseKey(key);
+}
+
+void SaveSkipTargets(const std::vector<std::wstring>& targets) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegPath, 0, nullptr, 0, KEY_WRITE,
+                        nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD count = static_cast<DWORD>(targets.size());
+    RegSetValueExW(key, L"SkipCount", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&count), sizeof(count));
+    for (DWORD i = 0; i < count; ++i) {
+        wchar_t name[32] = {};
+        swprintf_s(name, 32, L"Skip%03u", i);
+        WriteRegString(key, name, targets[i]);
+    }
+    RegCloseKey(key);
+}
+
+void AddSkipTarget(const std::wstring& appPath) {
+    const std::wstring key = NormalizeAppTarget(ResolveAppLocation(appPath));
+    if (key.empty()) return;
+    std::vector<std::wstring> targets;
+    LoadSkipTargets(targets);
+    if (ContainsTarget(targets, key)) return;
+    if (static_cast<int>(targets.size()) >= kMaxSkipTargets) {
+        targets.erase(targets.begin());
+    }
+    targets.push_back(key);
+    SaveSkipTargets(targets);
+}
+
+void RemoveSkipTarget(const std::wstring& appPath) {
+    const std::wstring key = NormalizeAppTarget(ResolveAppLocation(appPath));
+    if (key.empty()) return;
+    std::vector<std::wstring> targets;
+    LoadSkipTargets(targets);
+    const auto it = std::find(targets.begin(), targets.end(), key);
+    if (it == targets.end()) return;
+    targets.erase(it);
+    SaveSkipTargets(targets);
+}
+
+bool ReadAutoImportEnabled() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return true;
+    }
+    const bool enabled = ReadRegDword(key, L"AutoImportStartMenu", 1) != 0;
+    RegCloseKey(key);
+    return enabled;
+}
+
+void WriteAutoImportEnabled(bool enabled) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegPath, 0, nullptr, 0, KEY_WRITE,
+                        nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD value = enabled ? 1 : 0;
+    RegSetValueExW(key, L"AutoImportStartMenu", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
+    PWSTR raw = nullptr;
+    std::wstring path;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &raw)) && raw) {
+        path = raw;
+    }
+    if (raw) CoTaskMemFree(raw);
+    return path;
+}
+
+void CollectStartMenuLinks(const std::wstring& dir, int depth,
+                           std::vector<std::wstring>& out) {
+    if (dir.empty() || depth > 12) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        const std::wstring child = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (CompareNoCase(fd.cFileName, L"Startup") == 0) continue; // 开机启动项
+            CollectStartMenuLinks(child, depth + 1, out);
+        } else if (EndsWithNoCase(fd.cFileName, L".lnk")) {
+            out.push_back(child);
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+struct StartMenuEntry {
+    std::wstring name;
+    std::wstring path;
+};
+
+// 导入的应用从“最后一个非空页的最后一个应用之后”开始顺序追加，
+// 不在用户现有页面的中间空位里插队，最大程度保持已整理好的布局不变；
+// 最后一页也满了才新建页。
+bool AppendImportedApp(AppState& s, const std::wstring& path, int& placedPage) {
+    if (s.pages.empty()) s.pages.push_back(PageData{});
+
+    int targetPage = -1;
+    int targetSlot = -1;
+    for (int p = static_cast<int>(s.pages.size()) - 1; p >= 0; --p) {
+        if (IsPageEmpty(s.pages[p])) continue;
+        int lastUsed = -1;
+        for (int i = 0; i < kSlots; ++i) {
+            if (s.pages[p].slots[i].type != 0) lastUsed = i;
+        }
+        if (lastUsed + 1 < kSlots) {
+            targetPage = p;
+            targetSlot = lastUsed + 1;
+        }
+        break; // 只看最后一个非空页
+    }
+
+    if (targetPage < 0) {
+        bool allEmpty = true;
+        for (const PageData& page : s.pages) {
+            if (!IsPageEmpty(page)) { allEmpty = false; break; }
+        }
+        if (allEmpty) {
+            targetPage = 0;
+            targetSlot = 0;
+        } else if (static_cast<int>(s.pages.size()) < kMaxPages) {
+            s.pages.push_back(PageData{});
+            InvalidatePageCache(s);
+            targetPage = static_cast<int>(s.pages.size()) - 1;
+            targetSlot = 0;
+        } else {
+            return false;
+        }
+    }
+
+    AppEntry& entry = s.pages[targetPage].slots[targetSlot];
+    entry = AppEntry{};
+    entry.type = 1;
+    entry.path = path;
+    InvalidatePageCache(s, targetPage);
+    placedPage = targetPage;
+    return true;
+}
+
+// 返回本次新增的应用数量；firstPageOut 返回第一个新增应用落在哪一页
+int ImportStartMenuApps(AppState& s, int* firstPageOut = nullptr) {
+    if (firstPageOut) *firstPageOut = -1;
+
+    std::vector<std::wstring> links;
+    CollectStartMenuLinks(KnownFolderPath(FOLDERID_Programs), 0, links);
+    CollectStartMenuLinks(KnownFolderPath(FOLDERID_CommonPrograms), 0, links);
+    if (links.empty()) return 0;
+
+    static const wchar_t* const kAppExtensions[] = {
+        L".exe", L".com", L".msc", L".cpl", L".jar",
+    };
+    std::vector<StartMenuEntry> candidates;
+    candidates.reserve(links.size());
+    for (const auto& linkPath : links) {
+        StartMenuEntry entry;
+        entry.name = DisplayNameOf(linkPath);
+        entry.path = linkPath;
+        if (IsJunkStartMenuName(entry.name)) continue;
+        const std::wstring target = ResolveAppLocation(linkPath);
+        // 目标必须还存在且是文件（快捷方式残留 / 卸载后失效的不导入）
+        const DWORD attr = GetFileAttributesW(target.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            continue;
+        }
+        std::wstring lowerTarget = target;
+        for (auto& ch : lowerTarget) ch = static_cast<wchar_t>(towlower(ch));
+        // 跳过 Windows 自带系统管理工具/命令（需要时可手动拖入）
+        if (lowerTarget.compare(0, 10, L"c:\\windows") == 0) continue;
+        bool launchable = false;
+        for (const wchar_t* ext : kAppExtensions) {
+            if (EndsWithNoCase(target, ext)) { launchable = true; break; }
+        }
+        if (!launchable) continue;
+        candidates.push_back(std::move(entry));
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const StartMenuEntry& a, const StartMenuEntry& b) {
+                  const int cmp = CompareNoCase(a.name, b.name);
+                  if (cmp != 0) return cmp < 0;
+                  return CompareNoCase(a.path, b.path) < 0;
+              });
+
+    // 已有应用（含文件夹内）+ 用户手动移除记录：都按目标路径比较
+    std::vector<std::wstring> known;
+    for (const PageData& page : s.pages) {
+        for (int slot = 0; slot < kSlots; ++slot) {
+            const AppEntry& item = page.slots[slot];
+            if (item.type == 1) {
+                if (!item.path.empty()) {
+                    known.push_back(NormalizeAppTarget(ResolveAppLocation(item.path)));
+                }
+            } else if (item.type == 2) {
+                for (const auto& child : item.folderApps) {
+                    known.push_back(NormalizeAppTarget(ResolveAppLocation(child)));
+                }
+            }
+        }
+    }
+    LoadSkipTargets(known);
+
+    int added = 0;
+    for (const auto& candidate : candidates) {
+        const std::wstring target = ResolveAppLocation(candidate.path);
+        const std::wstring key = NormalizeAppTarget(target);
+        if (key.empty() || ContainsTarget(known, key)) continue;
+        int placedPage = -1;
+        if (!AppendImportedApp(s, candidate.path, placedPage)) break; // 页数已满
+        known.push_back(key);
+        if (firstPageOut && *firstPageOut < 0) *firstPageOut = placedPage;
+        ++added;
+    }
+    return added;
+}
+
+// 文件夹内「移除应用」：与文件夹外一致——从启动台彻底移除该应用
+// （拖出文件夹才是搬回主页）；文件夹只剩一个应用时按既有规则自动解散。
+void RemoveAppFromFolder(AppState& s, int page, int slot, int child) {
+    if (page < 0 || page >= static_cast<int>(s.pages.size()) ||
+        slot < 0 || slot >= kSlots) return;
+    AppEntry& folder = s.pages[page].slots[slot];
+    if (folder.type != 2) return;
+    if (child < 0 || child >= static_cast<int>(folder.folderApps.size())) return;
+
+    folder.folderApps.erase(folder.folderApps.begin() + child);
+    DissolveFolderIfNeeded(s, page, slot);
+
+    if (s.folderOpen && s.folderPage == page && s.folderSlot == slot &&
+        s.pages[page].slots[slot].type != 2) {
+        CloseFolder(s); // 文件夹已解散或清空：面板没有可显示的内容
+    }
+    if (s.pages[page].slots[slot].type == 0) {
+        PruneEmptyPages(s); // 文件夹被删空：所在页可能整页变空
+    } else {
+        InvalidatePageCache(s, page);
+    }
+}
+
+// 条目菜单：主网格应用与文件夹内应用完全一致
+//   打开 / 打开文件所在位置 / 移除应用 / 退出 DesktopLauncher
+// 文件夹条目：[打开 / 重命名 / 退出]
 void ShowContextMenu(AppState& s, POINT client) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    int page = -1;
     int slot = -1;
-    bool folderOpen = s.folderOpen;
-    if (!folderOpen) slot = HitMainSlot(s, client);
+    int child = -1;
+    int entryType = 0; // 1 应用，2 文件夹
+    std::wstring appPath;
 
-    if (slot >= 0 && s.currentPage < static_cast<int>(s.pages.size())) {
-        const AppEntry& entry = s.pages[s.currentPage].slots[slot];
-        if (entry.type == 1) {
-            AppendMenuW(menu, MF_STRING, kMenuAppOpen, L"打开");
-            AppendMenuW(menu, MF_STRING, kMenuAppRemove, L"移除应用");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        } else if (entry.type == 2) {
-            AppendMenuW(menu, MF_STRING, kMenuFolderOpen, L"打开");
-            AppendMenuW(menu, MF_STRING, kMenuFolderRename, L"重命名");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (s.folderOpen) {
+        const int hitChild = HitFolderChild(s, client);
+        if (hitChild >= 0 && s.folderPage >= 0 && s.folderSlot >= 0 &&
+            s.folderPage < static_cast<int>(s.pages.size())) {
+            const AppEntry& folder = s.pages[s.folderPage].slots[s.folderSlot];
+            if (folder.type == 2 &&
+                hitChild < static_cast<int>(folder.folderApps.size())) {
+                page = s.folderPage;
+                slot = s.folderSlot;
+                child = hitChild;
+                entryType = 1;
+                appPath = folder.folderApps[child];
+            }
         }
+    } else {
+        const int hitSlot = HitMainApp(s, client);
+        if (hitSlot >= 0 && s.currentPage >= 0 &&
+            s.currentPage < static_cast<int>(s.pages.size())) {
+            const AppEntry& entry = s.pages[s.currentPage].slots[hitSlot];
+            if (entry.type != 0) {
+                page = s.currentPage;
+                slot = hitSlot;
+                entryType = entry.type;
+                if (entryType == 1) appPath = entry.path;
+            }
+        }
+    }
+
+    if (entryType == 1) {
+        AppendMenuW(menu, MF_STRING, kMenuAppOpen, L"打开");
+        AppendMenuW(menu, MF_STRING, kMenuAppOpenLocation, L"打开文件所在位置");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuAppRemove, L"移除应用");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else if (entryType == 2) {
+        AppendMenuW(menu, MF_STRING, kMenuFolderOpen, L"打开");
+        AppendMenuW(menu, MF_STRING, kMenuFolderRename, L"重命名");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else {
+        // 空白区域：开始菜单导入开关
+        AppendMenuW(menu, MF_STRING, kMenuImportStartMenu, L"从开始菜单导入应用");
+        AppendMenuW(menu,
+                    MF_STRING | (s.autoImportStartMenu ? MF_CHECKED : MF_UNCHECKED),
+                    kMenuToggleAutoImport, L"启动时自动导入开始菜单应用");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING, kMenuExit, L"退出 DesktopLauncher");
 
@@ -2645,19 +3140,37 @@ void ShowContextMenu(AppState& s, POINT client) {
     const int cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, s.hwnd, nullptr);
     DestroyMenu(menu);
 
-    if (cmd == kMenuAppOpen && slot >= 0) {
-        ShellExecuteW(s.hwnd, L"open",
-                      s.pages[s.currentPage].slots[slot].path.c_str(),
-                      nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (cmd == kMenuAppRemove && slot >= 0) {
-        RemoveAppFromSlot(s, s.currentPage, slot);
+    if (cmd == kMenuAppOpen && !appPath.empty()) {
+        ShellExecuteW(s.hwnd, L"open", appPath.c_str(), nullptr, nullptr,
+                      SW_SHOWNORMAL);
+    } else if (cmd == kMenuAppOpenLocation && !appPath.empty()) {
+        OpenContainingFolder(s.hwnd, appPath);
+    } else if (cmd == kMenuAppRemove && entryType != 0) {
+        AddSkipTarget(appPath); // 手动移除的应用不再自动导入
+        if (child >= 0) {
+            RemoveAppFromFolder(s, page, slot, child);
+        } else {
+            RemoveAppFromSlot(s, page, slot);
+        }
         SavePages(s);
         DrawLauncher(s);
-    } else if (cmd == kMenuFolderOpen && slot >= 0) {
-        OpenFolder(s, s.currentPage, slot);
+    } else if (cmd == kMenuFolderOpen && entryType == 2) {
+        OpenFolder(s, page, slot);
         DrawLauncher(s);
-    } else if (cmd == kMenuFolderRename && slot >= 0) {
-        StartFolderRename(s, s.currentPage, slot);
+    } else if (cmd == kMenuFolderRename && entryType == 2) {
+        StartFolderRename(s, page, slot);
+    } else if (cmd == kMenuImportStartMenu) {
+        int firstPage = -1;
+        const int added = ImportStartMenuApps(s, &firstPage);
+        if (added > 0) {
+            s.currentPage = std::clamp(firstPage, 0,
+                                       static_cast<int>(s.pages.size()) - 1);
+            SavePages(s);
+            DrawLauncher(s);
+        }
+    } else if (cmd == kMenuToggleAutoImport) {
+        s.autoImportStartMenu = !s.autoImportStartMenu;
+        WriteAutoImportEnabled(s.autoImportStartMenu);
     } else if (cmd == kMenuExit) {
         DestroyWindow(s.hwnd);
     }
@@ -2675,7 +3188,9 @@ void HandleDroppedFiles(AppState& s, WPARAM wParam) {
         DragQueryFileW(drop, i, &path[0], static_cast<UINT>(path.size()));
         while (!path.empty() && path.back() == L'\0') path.pop_back();
         if (IsAcceptableDrop(path)) {
-            AddAppSomewhere(s, path);
+            if (AddAppSomewhere(s, path) >= 0) {
+                RemoveSkipTarget(path); // 用户主动拖入：解除“已移除”记录
+            }
         }
     }
     DragFinish(drop);
@@ -2716,6 +3231,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         LoadPages(*s);
         PruneEmptyPages(*s);
+        // 读取开始菜单补充应用（可在空白区域右键菜单关闭）
+        s->autoImportStartMenu = ReadAutoImportEnabled();
+        if (s->autoImportStartMenu) {
+            ImportStartMenuApps(*s);
+        }
         SavePages(*s);
         if (!CreateBacking(*s, w, h)) {
             MessageBoxW(hwnd, L"创建绘图缓冲失败。", L"DesktopLauncher",
